@@ -1887,6 +1887,165 @@ Security notes:
   SSH to reach it.
 - Whatever runs in the notebook runs on Google's machines under your Google account.
 
+To skip the tunnel and the copy-and-paste, run the browser next to mcpproxy instead; see
+Part 3.1.1.
+
+### Part 3.1.1: Colab without an SSH tunnel (a browser container)
+
+The SSH tunnel in Part 3.1 is needed because the Colab page runs in a browser on another
+machine. The alternative is to run the browser next to mcpproxy: a Chromium container that
+shares mcpproxy's network namespace. Inside it, the Colab page reaches colab-mcp's WebSocket
+as `localhost:8766`, so no tunnel is needed for Colab sessions, and the launcher can open
+the Colab tab itself, so nobody opens a URL by hand. Colab still asks for consent in the page
+("Connect to a local Colab MCP server", with Cancel and Connect) before it connects, so
+someone clicks Connect in the browser's web desktop once per session.
+
+Which to choose:
+
+- **Desktop browser and SSH tunnel (Part 3.1):** uses your own browser and Google profile.
+  You start a tunnel and open the URL every session.
+- **Browser container (this part):** you sign in to Google once, in the container's
+  browser, through its web desktop page. After that, an agent opens the Colab tab for each
+  session, and you only click Connect in Colab's consent dialog on the web desktop. The container's profile then holds a signed-in Google session (see the
+  security notes below).
+
+The example uses the [LinuxServer.io Chromium image](https://github.com/linuxserver/docker-chromium)
+(GPL-3.0), which shows the browser on a web desktop page ([Selkies](https://github.com/selkies-project/selkies),
+MPL-2.0). Pin the image by digest and update it on purpose. No GPU is needed.
+
+**1. A browser policy file.** Chromium reads managed policies from
+`/etc/chromium/policies/managed/`. This one lets only the Colab pages reach local
+addresses (so Chrome does not ask), blocks the browser from opening mcpproxy's own ports,
+and turns off password saving, sync and downloads:
+
+```json
+{
+  "LocalNetworkAccessAllowedForUrls": ["https://colab.research.google.com", "https://colab.google.com"],
+  "URLBlocklist": ["localhost:8887", "localhost:8888", "localhost:8889", "127.0.0.1:8887", "127.0.0.1:8888", "127.0.0.1:8889"],
+  "PasswordManagerEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "SyncDisabled": true,
+  "BrowserSignin": 0,
+  "DownloadRestrictions": 3
+}
+```
+
+`BrowserSignin: 0` blocks Chrome-level sign-in and sync, so passwords and history from the
+Google account never come down into the profile. Signing in to Google on web pages, which
+Colab needs, still works. Check `chrome://policy` after the first start.
+
+**2. The Colab browser.** It joins mcpproxy's network namespace, keeps its profile in a named
+volume, and listens for remote control (CDP) on `127.0.0.1:9222` and for the web desktop on
+`127.0.0.1:3001`, both inside the namespace only:
+
+```bash
+docker volume create colab-browser-profile
+docker run -d --name colab-browser --restart unless-stopped \
+  --network container:mcpproxy \
+  --memory 2g --cpus 1.5 --shm-size 1g \
+  -e PUID=1000 -e PGID=1000 -e TZ=Etc/UTC \
+  -e SELKIES_ADDR=127.0.0.1 \
+  -e HARDEN_DESKTOP=true -e SELKIES_ENABLE_SHARING=false -e SELKIES_ENABLE_CLIPBOARD=in \
+  -e CHROME_CLI="--remote-debugging-port=9222 --user-data-dir=/config/colab-profile" \
+  -v colab-browser-profile:/config \
+  -v /path/to/policy-colab:/etc/chromium/policies/managed:ro \
+  lscr.io/linuxserver/chromium@sha256:<digest>
+```
+
+`--network container:mcpproxy` ties the browser to the mcpproxy container: when mcpproxy is
+restarted or recreated, restart the browser container too (`docker restart colab-browser`),
+or it loses its network.
+
+**3. The provider YAML.** Point the launcher at the browser with `COLAB_MCP_BROWSER_CDP`.
+`COLAB_MCP_NOTEBOOK_URL` is optional; the template in this repository asks Colab for a T4
+GPU runtime instead of the empty scratch notebook (CPU):
+
+```yaml
+package:
+  command: >-
+    env COLAB_MCP_BROWSER_CDP=http://127.0.0.1:9222
+    COLAB_MCP_NOTEBOOK_URL=https://colab.research.google.com/github/BillJr99/mcpproxy/blob/main/assets/colab-gpu-t4.ipynb
+    uv run --no-project --python 3.13
+    --with git+https://github.com/googlecolab/colab-mcp@v1.0.2
+    python /app/colab_mcp_launcher.py
+```
+
+With `COLAB_MCP_BROWSER_CDP` set, `open_colab_browser_connection` opens the Colab tab in
+that browser (closing the tab it opened last time) and waits up to 60 seconds for it to
+connect; click Connect in Colab's consent dialog within that time. If it times out, the tab
+stays open: click Connect, then call `open_colab_browser_connection` again. If the
+browser cannot be reached, it returns `false` after 60 seconds and the launcher logs one
+line without the URL; `get_colab_connection_url` still works for the tunnel route.
+
+Compute: on Colab's free tier the T4 costs nothing, but Colab may refuse a GPU when the free
+allowance is used up, and the runtime then runs on CPU. If your Google plan includes Colab
+compute units, agents may use the included units (for example to switch to a faster GPU
+when a job needs one), but only the included units: never buy compute units, turn on
+pay-as-you-go, or upgrade a plan for an agent session. When the GPU or the included units
+run out, work on CPU or stop. The Colab Resources panel shows the remaining units.
+
+**4. Viewing the web desktop.** You need the page once, to sign in to Google, and later only
+to watch or to sign in again. The desktop listens on the namespace's loopback, which the host
+cannot reach directly, so run `scripts/browser_desktop_relay.py` on the host. It listens on
+the host's `127.0.0.1:3001` and forwards each connection into the container through
+`docker exec` (run it as a service so it survives reboots). Reach it from another machine
+with SSH:
+
+```bash
+python3 scripts/browser_desktop_relay.py colab-browser:3001 agent-browser:3011
+# on your own machine:
+ssh -N -L 3001:127.0.0.1:3001 you@mcpproxy-host
+# then open https://localhost:3001 and accept the self-signed certificate
+```
+
+Because the desktop is never published beyond loopback, it has no password; anyone who can
+run `docker exec` on the host already has full control of the container anyway. If you
+publish it any other way, set `CUSTOM_USER` and `PASSWORD` first.
+
+**5. A separate browser for agents (optional).** Agents should never browse inside the
+signed-in Google session. To give them a browser you can watch, run a second container with
+an empty profile, its own ports and a smaller cap, and point the Playwright provider at it:
+
+```bash
+docker run -d --name agent-browser --restart unless-stopped \
+  --network container:mcpproxy \
+  --memory 1g --cpus 1 --shm-size 512m \
+  -e PUID=1000 -e PGID=1000 -e TZ=Etc/UTC \
+  -e SELKIES_ADDR=127.0.0.1 -e CUSTOM_PORT=3010 -e CUSTOM_HTTPS_PORT=3011 \
+  -e HARDEN_DESKTOP=true -e SELKIES_ENABLE_SHARING=false -e SELKIES_ENABLE_CLIPBOARD=in \
+  -e CHROME_CLI="--remote-debugging-port=9223 --user-data-dir=/tmp/agent-profile" \
+  -v /path/to/policy-agent:/etc/chromium/policies/managed:ro \
+  lscr.io/linuxserver/chromium@sha256:<digest>
+```
+
+```yaml
+# tools/playwright.yaml (command only; the tools come from introspection)
+package:
+  command: npx -y @playwright/mcp@0.0.87 --cdp-endpoint http://127.0.0.1:9223 --output-dir /app/files/playwright
+```
+
+With `--cdp-endpoint`, Playwright attaches to that browser instead of launching its own, so
+`--headless`, `--isolated` and the `npx playwright install chrome` setup step no longer
+apply. Give the agent browser a policy that blocks local addresses (for example
+`"URLBlocklist": ["localhost", "127.0.0.1", "[::1]", "0.0.0.0", "file://*"]`) and turns off
+password saving and sync. Its web desktop is on port 3011; forward it the same way as 3001.
+Never point a browser-control server at the Colab browser's port 9222.
+
+Security notes for the browser container:
+
+- **The profile volume is a secret.** It holds the Google session cookies. Do not copy it,
+  back it up unencrypted, or let agents read it. Prefer a Google account used only for
+  Colab; if you use your main account, anything that can reach port 9222 can act as you in
+  Google.
+- **CDP is full control of the browser and has no password.** Keep it on `127.0.0.1` inside
+  the namespace and never publish it. Every process in the mcpproxy container (every
+  provider) can reach it, so install only providers you trust and pin their versions.
+- **Revoking:** sign out in the web desktop, remove the device under your Google account's
+  security settings, or delete the container and the `colab-browser-profile` volume.
+- Public work only, as in Part 3.1. Stop the container when you are not using Colab; the
+  profile stays in the volume.
+
 ---
 
 ### Part 3.25 — a remote, OAuth-protected server (e.g. the official Asana MCP)

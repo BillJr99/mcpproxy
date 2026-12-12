@@ -22,7 +22,7 @@ DELETE /api/files               — delete a file/dir (?root=&path=&recursive=)
 POST /api/oauth-bootstrap       — begin a provider-declared OAuth consent flow {name}
 POST /api/oauth-manual-callback — finish a flow from a pasted callback URL {target, callback}
 GET  /api/oauth-callback-status — callback listener / forwarder diagnostics
-POST /api/restart               — send SIGTERM to restart server
+POST /api/restart               — exit the process so the container supervisor restarts it
 GET  /api/config                — UI feature flags (e.g. web_terminal)
 GET  /api/provider-status       — per-provider init state {providers: {name: {status, error}}}
 WS   /ws/terminal               — interactive PTY terminal (optional ?cmd=…)
@@ -1029,6 +1029,26 @@ def _guard_secret_file(declared: str, roots: dict[str, Path]) -> Path:
         f"Refusing to write {declared!r}: token_file must live under one of "
         + ", ".join(sorted(str(b) for b in allowed)),
     )
+
+
+def _restart_process(grace: float = 8.0, pause=None) -> None:
+    """End this process so the supervisor (Docker restart policy) starts a fresh one.
+
+    SIGTERM alone is not enough: uvicorn's graceful shutdown waits for open
+    streamable-HTTP connections, so the process could keep running with the old
+    tool set while the API had already answered ok.  After ``grace`` seconds the
+    process exits outright; a restart policy brings it back with the tool YAMLs
+    re-read and every provider process respawned.
+    """
+    import time
+
+    (pause or time.sleep)(0.4)
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+    except Exception:
+        pass
+    (pause or time.sleep)(grace)
+    os._exit(0)
 
 
 def create_app(
@@ -2142,14 +2162,8 @@ def create_app(
 
     @app.post("/api/restart")
     async def restart() -> dict:
-        def _send():
-            import time; time.sleep(0.4)
-            try:
-                os.kill(os.getpid(), signal.SIGTERM)
-            except Exception:
-                pass
-        threading.Thread(target=_send, daemon=True).start()
-        return {"ok": True}
+        threading.Thread(target=_restart_process, daemon=True).start()
+        return {"ok": True, "mode": "process-exit"}
 
     # ── Client config (feature flags) ──────────────────────────────────────────
 
@@ -5188,7 +5202,7 @@ async function deleteProvider() {
 }
 
 async function restartServer() {
-  try { await api('POST', '/api/restart'); toast('Restart signal sent — reconnect in a moment'); }
+  try { await api('POST', '/api/restart'); toast('Server is exiting; it restarts under its container restart policy. Reconnect in a few seconds.'); }
   catch(e) { toast('Signal sent', true); }
 }
 

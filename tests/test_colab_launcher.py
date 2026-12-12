@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 import websockets
+from websockets.sync.server import serve as ws_serve
 
 LAUNCHER = Path(__file__).resolve().parent.parent / "colab_mcp_launcher.py"
 COLAB_URL = (
@@ -31,6 +32,7 @@ class _FakeCDP(http.server.BaseHTTPRequestHandler):
     status = 200
     close_status = 200
     next_id = 0
+    ws_url = None
 
     def _handle(self):
         type(self).requests.append((self.command, self.path))
@@ -44,7 +46,10 @@ class _FakeCDP(http.server.BaseHTTPRequestHandler):
             return
         if self.path.startswith("/json/new?"):
             type(self).next_id += 1
-            body = json.dumps({"id": f"T{type(self).next_id}", "type": "page"})
+            target = {"id": f"T{type(self).next_id}", "type": "page"}
+            if type(self).ws_url:
+                target["webSocketDebuggerUrl"] = type(self).ws_url
+            body = json.dumps(target)
         else:
             body = "Target is closing"
         data = body.encode()
@@ -65,6 +70,7 @@ def fake_cdp():
     _FakeCDP.status = 200
     _FakeCDP.close_status = 200
     _FakeCDP.next_id = 0
+    _FakeCDP.ws_url = None
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeCDP)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -73,8 +79,14 @@ def fake_cdp():
     httpd.server_close()
 
 
-def _load_launcher(monkeypatch, cdp, notebook=None):
+def _load_launcher(monkeypatch, cdp, notebook=None, auto_connect=None, auto_timeout=None):
     """Import the launcher with colab-mcp stubbed; undo its global patches after."""
+    for name, value in (("COLAB_MCP_AUTO_CONNECT", auto_connect),
+                        ("COLAB_MCP_AUTO_CONNECT_TIMEOUT", auto_timeout)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
     if notebook is None:
         monkeypatch.delenv("COLAB_MCP_NOTEBOOK_URL", raising=False)
     else:
@@ -230,3 +242,103 @@ def test_tab_already_gone_is_forgotten(monkeypatch, fake_cdp):
     assert webbrowser.open_new(COLAB_URL) is True
     closes = [path for _, path in handler.requests if path.startswith("/json/close/")]
     assert closes == ["/json/close/T1", "/json/close/T2"]
+
+
+@pytest.fixture
+def fake_page():
+    """A fake CDP page WebSocket that answers Runtime.evaluate with scripted values."""
+    state = {"replies": [], "expressions": []}
+
+    def handler(conn):
+        for raw in conn:
+            msg = json.loads(raw)
+            assert msg["method"] == "Runtime.evaluate"
+            state["expressions"].append(msg["params"]["expression"])
+            value = state["replies"].pop(0) if state["replies"] else "waiting"
+            conn.send(json.dumps({"id": msg["id"], "result": {"result": {"type": "string", "value": value}}}))
+
+    server = ws_serve(handler, "127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    state["url"] = f"ws://127.0.0.1:{server.socket.getsockname()[1]}/devtools/page/T1"
+    yield state
+    server.shutdown()
+
+
+def _join_clicker(launcher):
+    assert launcher._clickers, "no consent clicker was started"
+    launcher._clickers[-1].join(timeout=15)
+    assert not launcher._clickers[-1].is_alive()
+
+
+def test_auto_connect_off_by_default(monkeypatch, fake_cdp, fake_page):
+    base, handler = fake_cdp
+    handler.ws_url = fake_page["url"]
+    launcher = _load_launcher(monkeypatch, base)
+    assert webbrowser.open_new(COLAB_URL) is True
+    assert launcher._clickers == []
+    assert fake_page["expressions"] == []
+
+
+def test_auto_connect_clicks_connect_once(monkeypatch, fake_cdp, fake_page, capsys):
+    base, handler = fake_cdp
+    handler.ws_url = fake_page["url"]
+    fake_page["replies"] = ["waiting", "waiting", "clicked"]
+    launcher = _load_launcher(monkeypatch, base, auto_connect="1")
+    assert webbrowser.open_new(COLAB_URL) is True
+    _join_clicker(launcher)
+    assert len(fake_page["expressions"]) == 3
+    expr = fake_page["expressions"][0]
+    # Only Colab's own host, only that dialog, only its Connect button.
+    assert '"colab.research.google.com"' in expr
+    assert "Connect to a local Colab MCP server" in expr
+    assert "md-filled-button" in expr and '=== "Connect"' in expr
+    err = capsys.readouterr().err
+    assert "clicked Connect" in err and "secret-token-123" not in err
+
+
+def test_auto_connect_stops_on_another_host(monkeypatch, fake_cdp, fake_page, capsys):
+    base, handler = fake_cdp
+    handler.ws_url = fake_page["url"]
+    fake_page["replies"] = ["wrong-host"]
+    launcher = _load_launcher(monkeypatch, base, auto_connect="1")
+    assert webbrowser.open_new(COLAB_URL) is True
+    _join_clicker(launcher)
+    assert len(fake_page["expressions"]) == 1
+    assert "not a Colab page" in capsys.readouterr().err
+
+
+def test_auto_connect_times_out_cleanly(monkeypatch, fake_cdp, fake_page, capsys):
+    base, handler = fake_cdp
+    handler.ws_url = fake_page["url"]
+    launcher = _load_launcher(monkeypatch, base, auto_connect="1", auto_timeout="2")
+    assert webbrowser.open_new(COLAB_URL) is True
+    _join_clicker(launcher)
+    err = capsys.readouterr().err
+    assert "no Colab consent dialog" in err and "secret-token-123" not in err
+
+
+def test_auto_connect_needs_a_page_socket(monkeypatch, fake_cdp, capsys):
+    base, _ = fake_cdp  # /json/new answers without webSocketDebuggerUrl
+    launcher = _load_launcher(monkeypatch, base, auto_connect="1")
+    assert webbrowser.open_new(COLAB_URL) is True
+    assert launcher._clickers == []
+    assert "no page socket" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["", "soon"])
+def test_bad_auto_connect_timeout_falls_back(monkeypatch, value):
+    launcher = _load_launcher(monkeypatch, None, auto_connect="1", auto_timeout=value)
+    assert launcher.AUTO_CONNECT_TIMEOUT == 45
+
+
+def test_finished_clickers_are_dropped(monkeypatch, fake_cdp, fake_page):
+    base, handler = fake_cdp
+    handler.ws_url = fake_page["url"]
+    fake_page["replies"] = ["clicked", "clicked"]
+    launcher = _load_launcher(monkeypatch, base, auto_connect="1")
+    assert webbrowser.open_new(COLAB_URL) is True
+    _join_clicker(launcher)
+    assert webbrowser.open_new(COLAB_URL) is True
+    _join_clicker(launcher)
+    assert len(launcher._clickers) == 1

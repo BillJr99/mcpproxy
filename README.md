@@ -1897,8 +1897,9 @@ machine. The alternative is to run the browser next to mcpproxy: a Chromium cont
 shares mcpproxy's network namespace. Inside it, the Colab page reaches colab-mcp's WebSocket
 as `localhost:8766`, so no tunnel is needed for Colab sessions, and the launcher can open
 the Colab tab itself, so nobody opens a URL by hand. Colab still asks for consent in the page
-("Connect to a local Colab MCP server", with Cancel and Connect) before it connects, so
-someone clicks Connect in the browser's web desktop once per session.
+("Connect to a local Colab MCP server", with Cancel and Connect) before it connects: either
+someone clicks Connect in the browser's web desktop each session, or, with
+`COLAB_MCP_AUTO_CONNECT=1`, the launcher clicks it.
 
 Which to choose:
 
@@ -1906,7 +1907,8 @@ Which to choose:
   You start a tunnel and open the URL every session.
 - **Browser container (this part):** you sign in to Google once, in the container's
   browser, through its web desktop page. After that, an agent opens the Colab tab for each
-  session, and you only click Connect in Colab's consent dialog on the web desktop. The container's profile then holds a signed-in Google session (see the
+  session, and you click Connect in Colab's consent dialog on the web desktop, or let the
+  launcher click it (`COLAB_MCP_AUTO_CONNECT=1`) and do nothing at all. The container's profile then holds a signed-in Google session (see the
   security notes below).
 
 The example uses the [LinuxServer.io Chromium image](https://github.com/linuxserver/docker-chromium)
@@ -1957,24 +1959,38 @@ docker run -d --name colab-browser --restart unless-stopped \
 restarted or recreated, restart the browser container too (`docker restart colab-browser`),
 or it loses its network.
 
-**3. The provider YAML.** Point the launcher at the browser with `COLAB_MCP_BROWSER_CDP`.
-`COLAB_MCP_NOTEBOOK_URL` is optional; the template in this repository asks Colab for a T4
-GPU runtime instead of the empty scratch notebook (CPU):
+**3. The provider YAML.** Point the launcher at the browser with `COLAB_MCP_BROWSER_CDP`:
 
 ```yaml
 package:
   command: >-
     env COLAB_MCP_BROWSER_CDP=http://127.0.0.1:9222
-    COLAB_MCP_NOTEBOOK_URL=https://colab.research.google.com/github/BillJr99/mcpproxy/blob/main/assets/colab-gpu-t4.ipynb
     uv run --no-project --python 3.13
     --with git+https://github.com/googlecolab/colab-mcp@v1.0.2
     python /app/colab_mcp_launcher.py
 ```
 
+The tab opens Colab's scratch notebook, which keeps the runtime type you last chose there
+(Runtime, Change runtime type), so pick a GPU once in that browser if you want one.
+`COLAB_MCP_NOTEBOOK_URL` (optional) opens another notebook instead, keeping the connection
+part of the address. Use a notebook stored in your own Google Drive
+(`https://colab.research.google.com/drive/<file id>`), for example a copy of
+`assets/colab-gpu-t4.ipynb` from this repository, whose metadata asks for a T4. Do not point
+it at a notebook on GitHub: Colab then shows "Warning: This notebook was not authored by
+Google" and runs no cell until someone clicks Run anyway.
+
 With `COLAB_MCP_BROWSER_CDP` set, `open_colab_browser_connection` opens the Colab tab in
 that browser (closing the tab it opened last time) and waits up to 60 seconds for it to
 connect; click Connect in Colab's consent dialog within that time. If it times out, the tab
-stays open: click Connect, then call `open_colab_browser_connection` again. If the
+stays open: click Connect, then call `open_colab_browser_connection` again.
+
+`COLAB_MCP_AUTO_CONNECT=1` makes the launcher click Connect itself. After opening the tab it
+watches that tab only, for up to `COLAB_MCP_AUTO_CONNECT_TIMEOUT` seconds (default 45), and
+clicks only the single Connect button of an open dialog titled "Connect to a local Colab MCP
+server", and only on `colab.research.google.com`; it never clicks anything else, and stops
+if the tab shows another site. This skips the consent click that Colab asks a person to
+make, so turn it on only for a browser you control and are content to let agents connect
+without you. Add it to the command next to `COLAB_MCP_BROWSER_CDP`. If the
 browser cannot be reached, it returns `false` after 60 seconds and the launcher logs one
 line without the URL; `get_colab_connection_url` still works for the tunnel route.
 

@@ -1974,9 +1974,12 @@ that browser (closing the tab it opened last time) and waits for it to connect. 
 browser cannot be reached, it returns `false` after 60 seconds and the launcher logs one
 line without the URL; `get_colab_connection_url` still works for the tunnel route.
 
-The T4 is Colab's free tier: it costs nothing, but Colab may refuse a GPU when the free
-allowance is used up, and the runtime then runs on CPU. Work on CPU or stop then; never buy
-compute units for an agent session.
+Compute: on Colab's free tier the T4 costs nothing, but Colab may refuse a GPU when the free
+allowance is used up, and the runtime then runs on CPU. If your Google plan includes Colab
+compute units, agents may use the included units (for example to switch to a faster GPU
+when a job needs one), but only the included units: never buy compute units, turn on
+pay-as-you-go, or upgrade a plan for an agent session. When the GPU or the included units
+run out, work on CPU or stop. The Colab Resources panel shows the remaining units.
 
 **4. Viewing the web desktop.** You need the page once, to sign in to Google, and later only
 to watch or to sign in again. The desktop listens on the namespace's loopback, which the host

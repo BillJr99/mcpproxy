@@ -13,12 +13,17 @@ Usage: browser_desktop_relay.py CONTAINER:PORT[:HOST_PORT] [...]
 
 HOST_PORT defaults to PORT.  The container must have /lsiopy/bin/python3 (the
 LinuxServer.io images do); set RELAY_PYTHON to use another interpreter path.
+RELAY_DRAIN_SECONDS (default 30) limits how long a connection stays open after
+the client has finished sending.
 """
 import asyncio
 import os
 import sys
 
 PYTHON = os.environ.get("RELAY_PYTHON", "/lsiopy/bin/python3")
+# How long the container side may keep a connection open after the client has
+# finished sending, before the relay drops it (a silent or hung server).
+DRAIN_SECONDS = float(os.environ.get("RELAY_DRAIN_SECONDS", "30"))
 
 PUMP = r"""
 import os, socket, sys, threading
@@ -65,11 +70,16 @@ def _handler(container, port):
             stderr=asyncio.subprocess.DEVNULL,
         )
         upstream = asyncio.create_task(_copy(client_r, proc.stdin))
+        downstream = asyncio.create_task(_copy(proc.stdout, client_w))
         try:
-            # The connection is over when the container side ends; the client
-            # side may end first (a half-close) while the reply is still coming.
-            await _copy(proc.stdout, client_w)
+            # The connection is over when the container side ends.  The client
+            # side may end first (a half-close) while the reply is still coming,
+            # so then wait up to DRAIN_SECONDS for the container side.
+            await asyncio.wait({upstream, downstream}, return_when=asyncio.FIRST_COMPLETED)
+            if not downstream.done():
+                await asyncio.wait({downstream}, timeout=DRAIN_SECONDS)
         finally:
+            downstream.cancel()
             upstream.cancel()
             client_w.close()
             if proc.returncode is None:

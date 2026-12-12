@@ -37,6 +37,7 @@ YAML runs it with ``uv run``, for example::
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -83,7 +84,7 @@ async def _remember_server(self):
 
 websocket_server.ColabWebSocketServer.__aenter__ = _remember_server
 
-# The id of the tab this launcher last opened over CDP, closed on the next open.
+# Ids of the tabs this launcher opened over CDP, closed on the next open.
 _opened_tab: list = []
 
 
@@ -99,12 +100,18 @@ def _open_in_cdp_browser(url, *args, **kwargs):
     """
     if not BROWSER_CDP:
         return False
-    if _opened_tab:
-        # colab-mcp takes one connection at a time; drop the previous tab.
+    # colab-mcp takes one connection at a time; close the tabs opened before.
+    # A tab that is already gone (404) is forgotten; any other failure keeps
+    # its id so the next open tries again.
+    for tab in list(_opened_tab):
         try:
-            urllib.request.urlopen(f"{BROWSER_CDP}/json/close/{_opened_tab.pop()}", timeout=2).close()
+            urllib.request.urlopen(f"{BROWSER_CDP}/json/close/{tab}", timeout=2).close()
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                continue
         except Exception:
-            pass
+            continue
+        _opened_tab.remove(tab)
     # Encode every reserved character, so the #token fragment stays inside the
     # query string; Chromium decodes it back into the URL of the new tab.
     request = urllib.request.Request(

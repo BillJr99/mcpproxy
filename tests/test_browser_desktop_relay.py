@@ -61,13 +61,13 @@ def test_relay_copies_bytes_both_ways(tmp_path):
         echo.server_close()
 
 
-def _start_relay(tmp_path, target_port, listen_port):
+def _start_relay(tmp_path, target_port, listen_port, **extra_env):
     fake = tmp_path / "docker"
     # Record the pump's PID, then run it: docker exec -i CONTAINER PYTHON -c PUMP PORT
     fake.write_text(f'#!/bin/sh\necho $$ >> {tmp_path}/pids\nshift 3\nexec "$@"\n')
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
     env = dict(os.environ, PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
-               RELAY_PYTHON=sys.executable)
+               RELAY_PYTHON=sys.executable, **extra_env)
     relay = subprocess.Popen(
         [sys.executable, str(RELAY), f"browser:{target_port}:{listen_port}"],
         env=env, stdout=subprocess.PIPE, text=True,
@@ -133,3 +133,20 @@ def test_large_response_arrives_intact(tmp_path):
         relay.wait(timeout=10)
         blob.shutdown()
         blob.server_close()
+
+
+def test_silent_target_is_dropped_after_the_client_finishes(tmp_path):
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen()  # accepts, never replies, never closes
+    listen_port = _free_port()
+    relay = _start_relay(tmp_path, silent.getsockname()[1], listen_port, RELAY_DRAIN_SECONDS="1")
+    try:
+        with socket.create_connection(("127.0.0.1", listen_port), timeout=15) as c:
+            c.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            c.shutdown(socket.SHUT_WR)  # the client is done sending
+            assert c.recv(10) == b""  # the relay gives up and closes
+    finally:
+        relay.terminate()
+        relay.wait(timeout=10)
+        silent.close()

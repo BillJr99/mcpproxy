@@ -29,10 +29,15 @@ COLAB_URL = (
 class _FakeCDP(http.server.BaseHTTPRequestHandler):
     requests: list = []
     status = 200
+    close_status = 200
     next_id = 0
 
     def _handle(self):
         type(self).requests.append((self.command, self.path))
+        if self.path.startswith("/json/close/") and type(self).close_status != 200:
+            self.send_response(type(self).close_status)
+            self.end_headers()
+            return
         if type(self).status != 200:
             self.send_response(type(self).status)
             self.end_headers()
@@ -58,6 +63,7 @@ class _FakeCDP(http.server.BaseHTTPRequestHandler):
 def fake_cdp():
     _FakeCDP.requests = []
     _FakeCDP.status = 200
+    _FakeCDP.close_status = 200
     _FakeCDP.next_id = 0
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeCDP)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -200,3 +206,27 @@ def test_template_notebook_asks_for_a_t4_gpu():
     assert notebook["nbformat"] == 4
     assert notebook["metadata"]["accelerator"] == "GPU"
     assert notebook["metadata"]["colab"]["gpuType"] == "T4"
+
+
+def test_failed_close_is_retried_on_the_next_open(monkeypatch, fake_cdp):
+    base, handler = fake_cdp
+    _load_launcher(monkeypatch, base)
+    assert webbrowser.open_new(COLAB_URL) is True  # opens T1
+    handler.close_status = 500
+    assert webbrowser.open_new(COLAB_URL) is True  # close T1 fails, opens T2
+    handler.close_status = 200
+    assert webbrowser.open_new(COLAB_URL) is True  # closes T1 and T2, opens T3
+    closes = [path for _, path in handler.requests if path.startswith("/json/close/")]
+    assert closes == ["/json/close/T1", "/json/close/T1", "/json/close/T2"]
+
+
+def test_tab_already_gone_is_forgotten(monkeypatch, fake_cdp):
+    base, handler = fake_cdp
+    _load_launcher(monkeypatch, base)
+    assert webbrowser.open_new(COLAB_URL) is True  # T1
+    handler.close_status = 404  # someone closed it by hand
+    assert webbrowser.open_new(COLAB_URL) is True  # T2
+    handler.close_status = 200
+    assert webbrowser.open_new(COLAB_URL) is True
+    closes = [path for _, path in handler.requests if path.startswith("/json/close/")]
+    assert closes == ["/json/close/T1", "/json/close/T2"]

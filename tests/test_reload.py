@@ -43,3 +43,78 @@ def test_endpoint_uses_reloader(tmp_path, monkeypatch):
     monkeypatch.setattr(tool_registry, "reloader", lambda: {"added": ["x"]}, raising=False)
     body = client.post("/api/restart").json()
     assert body["ok"] is True and body["mode"] == "reload" and body["added"] == ["x"]
+
+
+def test_concurrent_reloads_do_not_race(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    monkeypatch.setattr(server, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(server, "_loaded_providers", {})
+    monkeypatch.setattr(server, "_start_bootstrap", lambda specs, states: None)
+    _write(tmp_path, "rl-c", "one")
+    server.reload_providers()
+    _write(tmp_path, "rl-c", "two")
+    real = server._unload_provider
+
+    def slow(name):
+        time.sleep(0.2)
+        real(name)
+
+    monkeypatch.setattr(server, "_unload_provider", slow)
+    errors = []
+
+    def run():
+        try:
+            server.reload_providers()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert errors == []
+
+
+def test_unload_clears_runtime_generation(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(server, "_loaded_providers", {})
+    monkeypatch.setattr(server, "_start_bootstrap", lambda specs, states: None)
+    _write(tmp_path, "rl-d", "one")
+    server.reload_providers()
+    server._runtime_generation["rl-d"] = 3
+    (tmp_path / "rl-d.yaml").unlink()
+    server.reload_providers()
+    assert "rl-d" not in server._runtime_generation
+
+
+def test_stale_bootstrap_does_not_apply(tmp_path, monkeypatch):
+    import provider_status
+
+    monkeypatch.setattr(server, "run_provider_setup", lambda spec: None)
+    spec = {"_config_path": str(tmp_path / "rl-e.yaml"), "tools": []}
+    old = provider_status.ProviderState(name="rl-e")
+    old.stale = True
+    called = []
+    monkeypatch.setattr(server, "build_tool_handlers", lambda s: called.append(1) or {})
+    server._resolve_provider(spec, old)
+    assert called == []
+
+
+def test_failed_register_is_reported_and_retried(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(server, "_loaded_providers", {})
+    monkeypatch.setattr(server, "_start_bootstrap", lambda specs, states: None)
+    _write(tmp_path, "rl-f", "one")
+    real = server.register_gated_provider
+
+    def boom(spec, state):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(server, "register_gated_provider", boom)
+    r = server.reload_providers()
+    assert "rl-f" in r["errors"]
+    monkeypatch.setattr(server, "register_gated_provider", real)
+    r = server.reload_providers()
+    assert r["added"] == ["rl-f"] and r["errors"] == {}
+    assert tool_registry.get("rl-f__one")

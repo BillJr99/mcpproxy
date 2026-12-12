@@ -1280,6 +1280,13 @@ def _resolve_provider(spec: dict[str, Any], state: provider_status.ProviderState
     build the handlers themselves marks the provider ``FAILED``.
     """
     source_path = spec.get("_config_path", "<unknown>")
+
+    def _stale() -> bool:
+        # A reload replaced or removed this provider while it was setting up.
+        return getattr(state, "stale", False)
+
+    if _stale():
+        return
     try:
         run_provider_setup(spec)
     except Exception as exc:
@@ -1289,6 +1296,8 @@ def _resolve_provider(spec: dict[str, Any], state: provider_status.ProviderState
             "build / requirements / setup_commands are fixed (see the editor)."
         )
         traceback.print_exc()
+    if _stale():
+        return
     try:
         state.handlers = {
             name: handler for name, (_spec, handler) in build_tool_handlers(spec).items()
@@ -1353,6 +1362,7 @@ def _unload_provider(name: str) -> None:
     _fp, spec, names = _loaded_providers.pop(name)
     names = names | _runtime_tools.pop(name, set())
     _disabled_tools.pop(name, None)
+    _runtime_generation.pop(name, None)
     for advertised in names:
         try:
             getattr(mcp, "local_provider", mcp).remove_tool(advertised)
@@ -1370,7 +1380,16 @@ def _start_bootstrap(specs: list[dict[str, Any]], states: dict[str, Any]) -> Non
     ).start()
 
 
-def reload_providers() -> dict[str, list[str]]:
+_reload_lock = threading.Lock()
+
+
+def reload_providers() -> dict[str, Any]:
+    """Serialised wrapper: concurrent restarts run one after another."""
+    with _reload_lock:
+        return _reload_providers_locked()
+
+
+def _reload_providers_locked() -> dict[str, Any]:
     """Re-read the tool YAMLs and apply the difference without exiting.
 
     New providers are registered, edited ones are unloaded and registered again
@@ -1385,24 +1404,38 @@ def reload_providers() -> dict[str, list[str]]:
         if n in _loaded_providers and _loaded_providers[n][0] != _fingerprint(s)
     )
     added = sorted(set(specs) - set(_loaded_providers))
+    errors: dict[str, str] = {}
     for name in removed + changed:
-        _unload_provider(name)
+        try:
+            _unload_provider(name)
+        except Exception as exc:  # noqa: BLE001 - keep going with the rest
+            errors[name] = f"unload failed: {exc}"
+            _loaded_providers.pop(name, None)
+        old_state = provider_status.get(name)
+        if old_state is not None:
+            old_state.stale = True
         provider_status.clear_state(name)
     pending, states = [], {}
     for name in changed + added:
         spec = specs[name]
-        if _background_setup_enabled():
-            state = provider_status.ProviderState(name=name)
-            provider_status.set_state(state)
-            register_gated_provider(spec, state)
-            pending.append(spec)
-            states[name] = state
-        else:
-            bootstrap_provider(spec)
-        _note_loaded(spec)
+        try:
+            if _background_setup_enabled():
+                state = provider_status.ProviderState(name=name)
+                provider_status.set_state(state)
+                register_gated_provider(spec, state)
+                pending.append(spec)
+                states[name] = state
+            else:
+                bootstrap_provider(spec)
+            _note_loaded(spec)
+        except Exception as exc:  # noqa: BLE001
+            # Leave it out of _loaded_providers so the next reload retries it.
+            errors[name] = f"register failed: {exc}"
+            _loaded_providers.pop(name, None)
+            provider_status.clear_state(name)
     if pending:
         _start_bootstrap(pending, states)
-    return {"added": added, "changed": changed, "removed": removed}
+    return {"added": added, "changed": changed, "removed": removed, "errors": errors}
 
 
 import tool_registry as _tool_registry_mod

@@ -1288,7 +1288,7 @@ docker compose restart mcp-host
 Or use the **Restart MCP Server** button in the web UI (`POST /api/restart`). It reloads in
 process, without exiting: new provider YAMLs are registered, edited ones are re-registered and
 their subprocesses respawn on the next call, deleted ones are removed, and unchanged ones are left
-alone. The response lists what was `added`, `changed` and `removed`, so containers that join this
+alone. The response lists what was `added`, `changed` and `removed`, plus any per-provider `errors` (a provider that failed to load is retried on the next restart; concurrent restarts run one at a time), so containers that join this
 one's network (a browser sidecar, for example) keep working. Settings read at start-up (ports,
 the env file, the server name) still need a container restart. MCP clients see the new tool list
 the next time they list tools.

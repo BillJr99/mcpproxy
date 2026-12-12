@@ -13,6 +13,14 @@ then starts colab-mcp unchanged:
   ``-p 127.0.0.1:8766:8766``, and reach it from the browser's machine through
   an SSH tunnel that uses the same port number on both ends.
 * ``webbrowser.open`` does nothing: there is no browser in the container.
+  If ``COLAB_MCP_BROWSER_CDP`` names a Chromium remote-debugging endpoint
+  (for example ``http://127.0.0.1:9222``, a browser container sharing this
+  container's network namespace), the URL is opened there instead, so the
+  Colab page connects with no one opening it by hand.
+* ``COLAB_MCP_NOTEBOOK_URL`` (optional) replaces Colab's empty scratch notebook
+  with another Colab notebook URL, for example ``assets/colab-gpu-t4.ipynb`` in
+  this repository opened through Colab's GitHub viewer, whose metadata asks for
+  a T4 GPU runtime.  The connection fragment is kept.
 * a new tool, ``get_colab_connection_url``, returns the URL to open instead.
 
 colab-mcp's own checks still apply: the socket accepts only the Colab origins,
@@ -26,7 +34,11 @@ YAML runs it with ``uv run``, for example::
         python /app/colab_mcp_launcher.py
 """
 
+import json
 import os
+import sys
+import urllib.parse
+import urllib.request
 import webbrowser
 
 import websockets
@@ -36,6 +48,17 @@ from colab_mcp import websocket_server
 
 BIND = os.environ.get("COLAB_MCP_BIND", "0.0.0.0")
 PORT = int(os.environ.get("COLAB_MCP_PORT", "8766"))
+BROWSER_CDP = os.environ.get("COLAB_MCP_BROWSER_CDP", "").rstrip("/")
+# A notebook to open instead of Colab's empty scratch notebook, for example one
+# whose metadata asks for a GPU runtime.  The connection fragment is kept.
+NOTEBOOK_URL = os.environ.get("COLAB_MCP_NOTEBOOK_URL", "").split("#")[0]
+
+
+def _with_notebook(url):
+    """Return *url* pointing at NOTEBOOK_URL, keeping its #connection fragment."""
+    if not NOTEBOOK_URL or "#" not in url:
+        return url
+    return f"{NOTEBOOK_URL}#{url.split('#', 1)[1]}"
 
 _servers: list = []
 _serve = websockets.serve
@@ -60,9 +83,45 @@ async def _remember_server(self):
 
 websocket_server.ColabWebSocketServer.__aenter__ = _remember_server
 
-# No browser here; the agent asks for the URL with get_colab_connection_url.
-webbrowser.open_new = lambda *args, **kwargs: False
-webbrowser.open = lambda *args, **kwargs: False
+# The id of the tab this launcher last opened over CDP, closed on the next open.
+_opened_tab: list = []
+
+
+def _open_in_cdp_browser(url, *args, **kwargs):
+    """Open *url* in the browser at BROWSER_CDP; return True if a tab opened.
+
+    Without BROWSER_CDP there is no browser here, and the agent asks for the
+    URL with get_colab_connection_url instead.  Errors never mention the URL,
+    because it carries the connection token.
+    """
+    if not BROWSER_CDP:
+        return False
+    if _opened_tab:
+        # colab-mcp takes one connection at a time; drop the previous tab.
+        try:
+            urllib.request.urlopen(f"{BROWSER_CDP}/json/close/{_opened_tab.pop()}", timeout=5).close()
+        except Exception:
+            pass
+    # Encode every reserved character, so the #token fragment stays inside the
+    # query string; Chromium decodes it back into the URL of the new tab.
+    request = urllib.request.Request(
+        f"{BROWSER_CDP}/json/new?{urllib.parse.quote(_with_notebook(url), safe='')}",
+        method="PUT",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            _opened_tab.append(json.load(response)["id"])
+    except Exception as exc:
+        print(
+            f"colab-mcp: could not open the Colab tab through CDP: {type(exc).__name__}",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+webbrowser.open_new = _open_in_cdp_browser
+webbrowser.open = _open_in_cdp_browser
 
 
 @colab_mcp.mcp.tool(
@@ -71,6 +130,8 @@ webbrowser.open = lambda *args, **kwargs: False
         "Returns the Colab URL that connects a browser tab to this server. "
         "Give it to the user to open in a browser signed in to Google, with an "
         "SSH tunnel forwarding the port named in the URL to the mcpproxy host. "
+        "Not needed when a browser container is configured: then "
+        "open_colab_browser_connection opens the tab itself. "
         "Then call open_colab_browser_connection, which waits up to 60 seconds "
         "for the tab to connect and unlocks the notebook tools. The URL holds a "
         "one-time token: do not store or log it."
@@ -80,7 +141,7 @@ def get_colab_connection_url() -> str:
     if not _servers:
         return "colab-mcp has not started its WebSocket server yet; try again."
     wss = _servers[-1]
-    return (
+    return _with_notebook(
         f"{websocket_server.COLAB}{websocket_server.SCRATCH_PATH}"
         f"#mcpProxyToken={wss.token}&mcpProxyPort={wss.port}"
     )

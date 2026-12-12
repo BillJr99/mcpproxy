@@ -3576,6 +3576,9 @@ class TestRestartEndpoint:
         assert calls == [("kill", fa.signal.SIGTERM), ("exit", 0)]
 
     def test_endpoint_reports_exit_and_schedules_restart(self, client, monkeypatch):
+        import tool_registry
+
+        monkeypatch.setattr(tool_registry, "reloader", None, raising=False)
         import frontend.app as fa
 
         started = []

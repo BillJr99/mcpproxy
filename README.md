@@ -1285,9 +1285,13 @@ Restart the container to pick up changes to tool YAML files:
 docker compose restart mcp-host
 ```
 
-Or use the **Restart MCP Server** button in the web UI (`POST /api/restart`). It ends the
-process, so the container must run with a restart policy such as `unless-stopped` (the compose
-file and the `docker run` example below set one) to come back with the new tool YAMLs loaded.
+Or use the **Restart MCP Server** button in the web UI (`POST /api/restart`). It reloads in
+process, without exiting: new provider YAMLs are registered, edited ones are re-registered and
+their subprocesses respawn on the next call, deleted ones are removed, and unchanged ones are left
+alone. The response lists what was `added`, `changed` and `removed`, so containers that join this
+one's network (a browser sidecar, for example) keep working. Settings read at start-up (ports,
+the env file, the server name) still need a container restart. MCP clients see the new tool list
+the next time they list tools.
 
 ### Production / CI (named volumes)
 

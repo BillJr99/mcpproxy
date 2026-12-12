@@ -22,7 +22,7 @@ DELETE /api/files               — delete a file/dir (?root=&path=&recursive=)
 POST /api/oauth-bootstrap       — begin a provider-declared OAuth consent flow {name}
 POST /api/oauth-manual-callback — finish a flow from a pasted callback URL {target, callback}
 GET  /api/oauth-callback-status — callback listener / forwarder diagnostics
-POST /api/restart               — exit the process so the container supervisor restarts it
+POST /api/restart               — reload tool YAMLs in process (exits only if no reloader)
 GET  /api/config                — UI feature flags (e.g. web_terminal)
 GET  /api/provider-status       — per-provider init state {providers: {name: {status, error}}}
 WS   /ws/terminal               — interactive PTY terminal (optional ?cmd=…)
@@ -2162,6 +2162,11 @@ def create_app(
 
     @app.post("/api/restart")
     async def restart() -> dict:
+        import tool_registry
+
+        if tool_registry.reloader is not None:
+            result = await asyncio.to_thread(tool_registry.reloader)
+            return {"ok": True, "mode": "reload", **result}
         threading.Thread(target=_restart_process, daemon=True).start()
         return {"ok": True, "mode": "process-exit"}
 
@@ -5202,7 +5207,7 @@ async function deleteProvider() {
 }
 
 async function restartServer() {
-  try { await api('POST', '/api/restart'); toast('Server is exiting; it restarts under its container restart policy. Reconnect in a few seconds.'); }
+  try { const r = await api('POST', '/api/restart'); toast(r && r.mode === 'reload' ? `Reloaded: ${r.added.length} added, ${r.changed.length} changed, ${r.removed.length} removed` : 'Server is exiting; it restarts under its container restart policy. Reconnect in a few seconds.'); }
   catch(e) { toast('Signal sent', true); }
 }
 

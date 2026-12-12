@@ -349,6 +349,10 @@ class ProcessSession:
         self._pending: dict[int, asyncio.Future] = {}
         self._stdout_task: asyncio.Task | None = None
         self._stdout_noise: list[str] = []
+        # Set when the server sends notifications/tools/list_changed (servers
+        # such as colab-mcp add tools at run time).  server.py re-lists the
+        # tools after the next call and clears it.
+        self.tools_changed = False
         # mcp-remote holds the handshake open for its own --auth-timeout.
         # Abandoning initialize before then kills the OAuth callback listener
         # out from under a user who is still authorizing — and out from under
@@ -426,7 +430,10 @@ class ProcessSession:
                     continue
                 rid = message.get("id")
                 if rid is None:
-                    continue  # a notification: nothing is waiting on it
+                    # A notification: nothing is waiting on it.
+                    if message.get("method") == "notifications/tools/list_changed":
+                        self.tools_changed = True
+                    continue
                 waiter = self._pending.pop(rid, None)
                 if waiter is None:
                     # A reply whose caller already gave up.  Dropping it here is

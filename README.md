@@ -56,6 +56,7 @@ unprefixed — the prefix is added automatically when the tool is registered.
 |---|---|
 | **8888** | MCP endpoint — `http://localhost:8888/mcp` |
 | **8889** | Web UI & OpenAI-compatible tools endpoint — `http://localhost:8889` |
+| **8766** | Optional, loopback only: the colab-mcp WebSocket when the Colab provider is used (see [Part 3.1](#part-31-servers-that-add-tools-while-running-google-colab)). |
 | **8887** | Loopback-only OAuth callback for containerized `mcp-remote` bridges. Bound by `mcp-remote` itself, not by mcpproxy, and only while a flow is pending — see [Manual OAuth callback](#manual-oauth-callback). |
 
 ## Message correlation
@@ -1797,6 +1798,92 @@ tools: []
 
 The server spawns the process, performs the MCP handshake once, then forwards every tool
 call to it. The process is reused across calls (started lazily on the first tool call).
+
+### Part 3.1: servers that add tools while running (Google Colab)
+
+Some MCP servers change their tool list after they start, and announce it with the
+`notifications/tools/list_changed` message. mcpproxy watches for that message from
+package providers. After the tool call during which it arrives, mcpproxy asks the
+server for its tool list again, then:
+
+- registers each new tool as `<provider>__<tool>`, with the description and input
+  schema the server reports;
+- removes tools it added this way that the server no longer lists (tools declared in
+  the YAML are never removed);
+- sends `notifications/tools/list_changed` to the client that made the call, so the
+  client fetches the new list. Other connected clients see the new tools on their
+  next `tools/list`.
+
+A client that ignores `list_changed` still sees the new tools after it reconnects or
+lists tools again.
+
+Google's [colab-mcp](https://github.com/googlecolab/colab-mcp) server (Apache-2.0)
+works this way: it starts with one tool, and adds the notebook tools only once a
+Colab page in a browser connects to it. It also expects a desktop browser on the same
+machine, so the image includes `colab_mcp_launcher.py`, which runs colab-mcp in the
+container with three changes:
+
+- its WebSocket listens on a fixed port, `COLAB_MCP_PORT` (default `8766`), bound to
+  `COLAB_MCP_BIND` (default `0.0.0.0` inside the container);
+- it never tries to open a browser;
+- it adds a tool, `get_colab_connection_url`, that returns the Colab URL to open.
+
+colab-mcp's own checks are unchanged: the socket accepts only the Colab origins,
+requires the one-time token from the URL, and takes one connection at a time.
+
+```yaml
+# tools/colab-mcp.yaml
+documentation: |
+  Drives a Google Colab notebook open in your browser. Call
+  get_colab_connection_url, open the URL in a browser signed in to Google
+  (with the SSH tunnel below running), then call open_colab_browser_connection.
+package:
+  command: >-
+    uv run --no-project --python 3.13
+    --with git+https://github.com/googlecolab/colab-mcp@v1.0.2
+    python /app/colab_mcp_launcher.py
+tools:
+  - name: get_colab_connection_url
+    description: Returns the Colab URL that connects a browser tab to this server.
+    input_schema: {type: object, properties: {}}
+  - name: open_colab_browser_connection
+    description: Waits up to 60 seconds for the Colab tab to connect and unlocks the notebook tools. Returns true when connected.
+    input_schema: {type: object, properties: {}}
+```
+
+Publish the port on the host's loopback only, and use the same number on both sides,
+because the Colab page connects to `ws://localhost:<port>` with the port from the URL:
+
+```bash
+docker run ... -p 127.0.0.1:8766:8766 ... ghcr.io/billjr99/mcpproxy:latest
+```
+
+The Colab page runs in your own browser, so the WebSocket must reach your browser's
+machine as `localhost:8766`. If mcpproxy runs on another machine, forward the port
+over SSH before you open the URL, and keep the tunnel open for the session:
+
+```bash
+ssh -N -L 8766:127.0.0.1:8766 you@mcpproxy-host
+```
+
+Each session:
+
+1. Start the tunnel (skip it if the browser runs on the mcpproxy host).
+2. The agent calls `colab-mcp__get_colab_connection_url` and gives you the URL.
+3. Open the URL in a browser signed in to Google. Chrome may ask to let the page reach
+   devices on your local network; allow it for `colab.research.google.com`.
+4. The agent calls `colab-mcp__open_colab_browser_connection`. It returns `true` once
+   the page has connected, and the notebook tools appear as `colab-mcp__<tool>`.
+5. When you finish, close the tab and stop the tunnel. The token changes whenever the
+   server restarts.
+
+Security notes:
+
+- The URL carries a token that lets anyone who can reach the port drive your notebook.
+  Do not paste it into shared places. mcpproxy itself does not print tool results.
+- Never publish the port on a LAN or public interface. Keep it on `127.0.0.1` and use
+  SSH to reach it.
+- Whatever runs in the notebook runs on Google's machines under your Google account.
 
 ---
 

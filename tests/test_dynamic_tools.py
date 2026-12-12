@@ -352,3 +352,52 @@ class TestPartialSyncFailures:
                 assert server._runtime_tools["dyn"] == set()
         finally:
             await _close_sessions(dynamic_provider)
+
+    @pytest.mark.asyncio
+    async def test_midway_sync_failure_stays_retryable(self, dynamic_provider, monkeypatch):
+        # Two new tools in one sync; the second registration blows up halfway.
+        session = process_runner.get_session(dynamic_provider)
+        server._runtime_generation.pop("dyn", None)
+        try:
+            await session.call_tool("connect", {})
+            real_list = session.list_tools
+
+            async def two_new_tools():
+                tools = await real_list()
+                extra = dict(tools[0])
+                extra["name"] = "run_cell2"
+                return tools + [extra]
+
+            monkeypatch.setattr(session, "list_tools", two_new_tools)
+            real_register = server.register_tool
+            calls = {"n": 0}
+
+            def boom_on_second(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("midway boom")
+                return real_register(*args, **kwargs)
+
+            monkeypatch.setattr(server, "register_tool", boom_on_second)
+            with pytest.raises(RuntimeError):
+                await server.refresh_process_tools(
+                    "dyn", session, dynamic_provider, None, None, None
+                )
+            assert session.tools_changed is True
+            assert server._runtime_generation.get("dyn") is None
+            # The retry registers what is missing and commits the generation.
+            monkeypatch.setattr(server, "register_tool", real_register)
+            await server.refresh_process_tools(
+                "dyn", session, dynamic_provider, None, None, None
+            )
+            assert tool_registry.get("dyn__run_cell") is not None
+            assert tool_registry.get("dyn__run_cell2") is not None
+            assert server._runtime_generation.get("dyn") == session.generation
+        finally:
+            tool_registry.unregister("dyn__run_cell2")
+            try:
+                server.mcp.local_provider.remove_tool("dyn__run_cell2")
+            except Exception:
+                pass
+            server._runtime_generation.pop("dyn", None)
+            await _close_sessions(dynamic_provider)

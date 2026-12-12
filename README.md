@@ -1809,13 +1809,15 @@ server for its tool list again, then:
 - registers each new tool as `<provider>__<tool>`, with the description and input
   schema the server reports;
 - removes tools it added this way that the server no longer lists (tools declared in
-  the YAML are never removed);
+  the YAML are never removed, and tools marked `enabled: false` are never added);
 - sends `notifications/tools/list_changed` to the client that made the call, so the
   client fetches the new list. Other connected clients see the new tools on their
   next `tools/list`.
 
-A client that ignores `list_changed` still sees the new tools after it reconnects or
-lists tools again.
+mcpproxy also lists the tools again when the server process restarts, if it added
+tools at run time, because the new process may not offer them yet. If listing fails,
+the next call tries again. A client that ignores `list_changed` still sees the new
+tools after it reconnects or lists tools again.
 
 Google's [colab-mcp](https://github.com/googlecolab/colab-mcp) server (Apache-2.0)
 works this way: it starts with one tool, and adds the notebook tools only once a

@@ -51,6 +51,9 @@ _DYNAMIC_SERVER = textwrap.dedent(
                       "method": "notifications/tools/list_changed"})
                 text = "true"
             else:
+                # A notification that is not list_changed must not trigger a refresh.
+                send({"jsonrpc": "2.0", "method": "notifications/message",
+                      "params": {"level": "info", "data": "running"}})
                 text = "ran " + msg["params"]["arguments"].get("code", "")
             send({"jsonrpc": "2.0", "id": rid,
                   "result": {"content": [{"type": "text", "text": text}]}})
@@ -60,8 +63,7 @@ _DYNAMIC_SERVER = textwrap.dedent(
 )
 
 
-@pytest.fixture()
-def dynamic_provider(tmp_path):
+def _register(tmp_path, extra_tools=()):
     script = tmp_path / "dynamic_server.py"
     script.write_text(_DYNAMIC_SERVER)
     command = f"{sys.executable} {script}"
@@ -73,10 +75,14 @@ def dynamic_provider(tmp_path):
              "input_schema": {"type": "object", "properties": {}}},
             {"name": "disconnect", "description": "disconnect",
              "input_schema": {"type": "object", "properties": {}}},
+            *extra_tools,
         ],
     }
     server.register_provider(spec)
-    yield command
+    return command
+
+
+def _unregister_all():
     for name in ("dyn__connect", "dyn__disconnect", "dyn__run_cell"):
         try:
             server.mcp.local_provider.remove_tool(name)
@@ -84,6 +90,38 @@ def dynamic_provider(tmp_path):
             pass
         tool_registry.unregister(name)
     server._runtime_tools.pop("dyn", None)
+    server._disabled_tools.pop("dyn", None)
+
+
+@pytest.fixture()
+def dynamic_provider(tmp_path):
+    command = _register(tmp_path)
+    yield command
+    _unregister_all()
+
+
+@pytest.fixture()
+def provider_with_disabled_run_cell(tmp_path):
+    command = _register(tmp_path, [
+        {"name": "run_cell", "description": "run", "enabled": False,
+         "input_schema": {"type": "object", "properties": {}}},
+    ])
+    yield command
+    _unregister_all()
+
+
+async def _kill_and_settle(session):
+    """Kill the server process and let the old stdout reader finish with it."""
+    session.kill()
+    await session._proc.wait()
+    try:
+        await session._stdout_task
+    except Exception:
+        pass
+
+
+def _session_for(command):
+    return next(s for k, s in process_runner._sessions.items() if k[0] == command)
 
 
 async def _close_sessions(command):
@@ -170,5 +208,61 @@ class TestRuntimeTools:
                 await client.call_tool("dyn__connect", {})
                 names = {t.name for t in await client.list_tools()}
                 assert "dyn__run_cell" in names
+        finally:
+            await _close_sessions(dynamic_provider)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_refresh_is_retried_on_the_next_call(
+        self, dynamic_provider, monkeypatch
+    ):
+        try:
+            async with Client(server.mcp) as client:
+                await client.call_tool("dyn__disconnect", {})  # spawns the session
+                session = _session_for(dynamic_provider)
+                real_list = session.list_tools
+                calls = {"n": 0}
+
+                async def flaky_list():
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise RuntimeError("transient")
+                    return await real_list()
+
+                monkeypatch.setattr(session, "list_tools", flaky_list)
+                await client.call_tool("dyn__connect", {})
+                assert session.tools_changed is True
+                await client.call_tool("dyn__connect", {})
+                names = {t.name for t in await client.list_tools()}
+                assert "dyn__run_cell" in names
+        finally:
+            await _close_sessions(dynamic_provider)
+
+    @pytest.mark.asyncio
+    async def test_tools_disabled_in_yaml_stay_off(self, provider_with_disabled_run_cell):
+        try:
+            async with Client(server.mcp) as client:
+                await client.call_tool("dyn__connect", {})
+                names = {t.name for t in await client.list_tools()}
+                assert "dyn__run_cell" not in names
+        finally:
+            await _close_sessions(provider_with_disabled_run_cell)
+
+    @pytest.mark.asyncio
+    async def test_runtime_tools_are_rechecked_after_a_respawn(self, dynamic_provider):
+        try:
+            async with Client(server.mcp) as client:
+                await client.call_tool("dyn__connect", {})
+                session = _session_for(dynamic_provider)
+                # The server process dies; the respawned one starts without run_cell.
+                await _kill_and_settle(session)
+                await client.call_tool("dyn__disconnect", {})
+                names = {t.name for t in await client.list_tools()}
+                assert "dyn__run_cell" not in names
+                # A respawn with no announcement still drops what the new process lacks.
+                await client.call_tool("dyn__connect", {})
+                await _kill_and_settle(session)
+                await client.call_tool("dyn__run_cell", {"code": "1"})
+                names = {t.name for t in await client.list_tools()}
+                assert "dyn__run_cell" not in names
         finally:
             await _close_sessions(dynamic_provider)

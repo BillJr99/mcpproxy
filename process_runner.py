@@ -353,6 +353,9 @@ class ProcessSession:
         # such as colab-mcp add tools at run time).  server.py re-lists the
         # tools after the next call and clears it.
         self.tools_changed = False
+        # Counts spawns, so server.py can tell that the process it last listed
+        # tools from has been replaced by a fresh one.
+        self.generation = 0
         # mcp-remote holds the handshake open for its own --auth-timeout.
         # Abandoning initialize before then kills the OAuth callback listener
         # out from under a user who is still authorizing — and out from under
@@ -582,6 +585,7 @@ class ProcessSession:
             limit=STREAM_LIMIT,
             start_new_session=True,
         )
+        self.generation += 1
         with _live_groups_lock:
             _live_groups.add(self._proc.pid)
         # Begin scraping stderr immediately so an OAuth authorization URL is

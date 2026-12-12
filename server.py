@@ -609,6 +609,11 @@ def _get_rest_config(spec: dict[str, Any]) -> dict[str, Any] | None:
 # notifications/tools/list_changed: provider name -> advertised tool names.
 # Only these are ever removed again; tools declared in YAML always stay.
 _runtime_tools: dict[str, set[str]] = {}
+# Upstream tool names a package provider's YAML marks ``enabled: false``.
+# A refresh never registers them.
+_disabled_tools: dict[str, set[str]] = {}
+# Process generation each provider's runtime tools were last listed from.
+_runtime_generation: dict[str, int] = {}
 
 
 def _make_process_handler(
@@ -622,7 +627,9 @@ def _make_process_handler(
 
     With ``provider_name`` set, a call after which the server has announced
     ``notifications/tools/list_changed`` also re-lists its tools, registers
-    the new ones and tells the calling client the tool list changed.
+    the new ones and tells the calling client the tool list changed.  It also
+    re-lists after the server process was respawned, if the provider has tools
+    added at run time, because the new process may not offer them.
     """
     from process_runner import get_session
 
@@ -633,13 +640,17 @@ def _make_process_handler(
         except Exception as exc:
             traceback.print_exc()
             return {"ok": False, "error": str(exc), "tool": tool_name}
-        if provider_name and session.tools_changed:
+        respawned = bool(_runtime_tools.get(provider_name or "")) and (
+            _runtime_generation.get(provider_name or "") != session.generation
+        )
+        if provider_name and (session.tools_changed or respawned):
             try:
                 await refresh_process_tools(
                     provider_name, session, command, cwd, env_keys,
                     (context or {}).get("mcp_context"),
                 )
-            except Exception:  # noqa: BLE001 — the call itself succeeded
+            except Exception as exc:  # noqa: BLE001 — the call itself succeeded
+                print(f"Could not refresh the tool list of {provider_name}: {exc}")
                 traceback.print_exc()
         return result
 
@@ -663,15 +674,22 @@ async def refresh_process_tools(
     fetches the new list.
     """
     session.tools_changed = False
-    upstream = await session.list_tools()
+    try:
+        upstream = await session.list_tools()
+    except Exception:
+        # Keep the flag so the next call tries again.
+        session.tools_changed = True
+        raise
+    _runtime_generation[provider_name] = session.generation
     listed: set[str] = set()
     added = removed = 0
     known = _runtime_tools.setdefault(provider_name, set())
+    disabled = _disabled_tools.get(provider_name, set())
     from tool_registry import get as _registry_get, unregister as _registry_unregister
 
     for tool in upstream:
         name = tool.get("name")
-        if not name:
+        if not name or name in disabled:
             continue
         advertised = advertised_tool_name(provider_name, name)
         listed.add(advertised)
@@ -860,9 +878,11 @@ def build_tool_handlers(
 
     elif command is not None:
         # ── package provider (npx / uvx / python -m / any binary) ──────────
+        disabled = _disabled_tools[provider_name] = set()
         for tool_spec in spec.get("tools", []):
             tool_name = tool_spec.get("name", "<unnamed>")
             if not tool_is_enabled(tool_spec):
+                disabled.add(tool_name)
                 print(f"Skipping disabled tool: {advertised_tool_name(provider_name, tool_name)}")
                 continue
             handler = _make_process_handler(

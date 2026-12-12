@@ -18,9 +18,11 @@ then starts colab-mcp unchanged:
   container's network namespace), the URL is opened there instead, so the
   Colab page connects with no one opening it by hand.
 * ``COLAB_MCP_NOTEBOOK_URL`` (optional) replaces Colab's empty scratch notebook
-  with another Colab notebook URL, for example ``assets/colab-gpu-t4.ipynb`` in
-  this repository opened through Colab's GitHub viewer, whose metadata asks for
-  a T4 GPU runtime.  The connection fragment is kept.
+  with another Colab notebook URL, for example a Drive copy of
+  ``assets/colab-gpu-t4.ipynb`` in this repository, whose metadata asks for a
+  T4 GPU runtime.  The connection fragment is kept.  Notebooks opened from
+  GitHub show Colab's "not authored by Google" warning and run nothing until a
+  person accepts it, so use a notebook in Drive.
 * ``COLAB_MCP_AUTO_CONNECT=1`` (optional, with ``COLAB_MCP_BROWSER_CDP``) also
   clicks Connect in Colab's "Connect to a local Colab MCP server" consent
   dialog in the tab it opened, so no one has to.  It skips that consent click,

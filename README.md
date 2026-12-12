@@ -1959,19 +1959,25 @@ docker run -d --name colab-browser --restart unless-stopped \
 restarted or recreated, restart the browser container too (`docker restart colab-browser`),
 or it loses its network.
 
-**3. The provider YAML.** Point the launcher at the browser with `COLAB_MCP_BROWSER_CDP`.
-`COLAB_MCP_NOTEBOOK_URL` is optional; the template in this repository asks Colab for a T4
-GPU runtime instead of the empty scratch notebook (CPU):
+**3. The provider YAML.** Point the launcher at the browser with `COLAB_MCP_BROWSER_CDP`:
 
 ```yaml
 package:
   command: >-
     env COLAB_MCP_BROWSER_CDP=http://127.0.0.1:9222
-    COLAB_MCP_NOTEBOOK_URL=https://colab.research.google.com/github/BillJr99/mcpproxy/blob/main/assets/colab-gpu-t4.ipynb
     uv run --no-project --python 3.13
     --with git+https://github.com/googlecolab/colab-mcp@v1.0.2
     python /app/colab_mcp_launcher.py
 ```
+
+The tab opens Colab's scratch notebook, which keeps the runtime type you last chose there
+(Runtime, Change runtime type), so pick a GPU once in that browser if you want one.
+`COLAB_MCP_NOTEBOOK_URL` (optional) opens another notebook instead, keeping the connection
+part of the address. Use a notebook stored in your own Google Drive
+(`https://colab.research.google.com/drive/<file id>`), for example a copy of
+`assets/colab-gpu-t4.ipynb` from this repository, whose metadata asks for a T4. Do not point
+it at a notebook on GitHub: Colab then shows "Warning: This notebook was not authored by
+Google" and runs no cell until someone clicks Run anyway.
 
 With `COLAB_MCP_BROWSER_CDP` set, `open_colab_browser_connection` opens the Colab tab in
 that browser (closing the tab it opened last time) and waits up to 60 seconds for it to

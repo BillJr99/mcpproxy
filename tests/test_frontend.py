@@ -3561,3 +3561,33 @@ class TestMissingSecretHeaderNoteJs:
         note = self._run(["A", "B"], {"A": {"headers": ["X-A"], "covers_all": True},
                                       "B": {"headers": ["X-B"], "covers_all": False}})
         assert note.count(";") == 1 and note.startswith("A can") and "B can" in note
+
+
+class TestRestartEndpoint:
+    """POST /api/restart must really end the process, not just ask politely."""
+
+    def test_force_exits_when_sigterm_is_ignored(self, monkeypatch):
+        import frontend.app as fa
+
+        calls = []
+        monkeypatch.setattr(fa.os, "kill", lambda pid, sig: calls.append(("kill", sig)))
+        monkeypatch.setattr(fa.os, "_exit", lambda code: calls.append(("exit", code)))
+        fa._restart_process(grace=0, pause=lambda s: None)
+        assert calls == [("kill", fa.signal.SIGTERM), ("exit", 0)]
+
+    def test_endpoint_reports_exit_and_schedules_restart(self, client, monkeypatch):
+        import tool_registry
+
+        monkeypatch.setattr(tool_registry, "reloader", None, raising=False)
+        import frontend.app as fa
+
+        started = []
+        monkeypatch.setattr(fa, "_restart_process", lambda *a, **k: started.append(1))
+        body = client.post("/api/restart").json()
+        assert body["ok"] is True and body["mode"] == "process-exit"
+        import time
+        for _ in range(50):
+            if started:
+                break
+            time.sleep(0.05)
+        assert started

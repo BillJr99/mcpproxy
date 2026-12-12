@@ -68,3 +68,8 @@ def all_states() -> dict[str, ProviderState]:
 def clear() -> None:
     """Remove all states.  Used only in tests."""
     _states.clear()
+
+
+def clear_state(name: str) -> None:
+    """Forget one provider's state (it was removed or is being reloaded)."""
+    _states.pop(name, None)

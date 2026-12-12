@@ -1280,6 +1280,13 @@ def _resolve_provider(spec: dict[str, Any], state: provider_status.ProviderState
     build the handlers themselves marks the provider ``FAILED``.
     """
     source_path = spec.get("_config_path", "<unknown>")
+
+    def _stale() -> bool:
+        # A reload replaced or removed this provider while it was setting up.
+        return getattr(state, "stale", False)
+
+    if _stale():
+        return
     try:
         run_provider_setup(spec)
     except Exception as exc:
@@ -1289,6 +1296,8 @@ def _resolve_provider(spec: dict[str, Any], state: provider_status.ProviderState
             "build / requirements / setup_commands are fixed (see the editor)."
         )
         traceback.print_exc()
+    if _stale():
+        return
     try:
         state.handlers = {
             name: handler for name, (_spec, handler) in build_tool_handlers(spec).items()
@@ -1320,6 +1329,119 @@ def _background_bootstrap(
 _PENDING_SPECS: list[dict[str, Any]] = []
 _PENDING_STATES: dict[str, provider_status.ProviderState] = {}
 
+# provider name -> (spec fingerprint, spec, advertised tool names), for reload.
+_loaded_providers: dict[str, tuple[str, dict[str, Any], set[str]]] = {}
+
+
+def _provider_key(spec: dict[str, Any]) -> str:
+    source_path = spec.get("_config_path", "<unknown>")
+    return Path(source_path).stem if source_path != "<unknown>" else ""
+
+
+def _fingerprint(spec: dict[str, Any]) -> str:
+    import json
+
+    return json.dumps(spec, sort_keys=True, default=str)
+
+
+def _note_loaded(spec: dict[str, Any]) -> None:
+    name = _provider_key(spec)
+    names = {
+        advertised_tool_name(name, t.get("name", "<unnamed>"))
+        for t in spec.get("tools", [])
+        if tool_is_enabled(t)
+    }
+    _loaded_providers[name] = (_fingerprint(spec), spec, names)
+
+
+def _unload_provider(name: str) -> None:
+    """Drop a provider's tools and live subprocess sessions."""
+    from process_runner import kill_sessions_for
+    from tool_registry import unregister as _registry_unregister
+
+    _fp, spec, names = _loaded_providers.pop(name)
+    names = names | _runtime_tools.pop(name, set())
+    _disabled_tools.pop(name, None)
+    _runtime_generation.pop(name, None)
+    for advertised in names:
+        try:
+            getattr(mcp, "local_provider", mcp).remove_tool(advertised)
+        except Exception as exc:  # noqa: BLE001 - already gone
+            print(f"Tool {advertised} was not registered any more: {exc}")
+        _registry_unregister(advertised)
+    command = _get_package_command(spec)
+    if command:
+        kill_sessions_for(command)
+
+
+def _start_bootstrap(specs: list[dict[str, Any]], states: dict[str, Any]) -> None:
+    threading.Thread(
+        target=_background_bootstrap, args=(specs, states), daemon=True, name="provider-reload"
+    ).start()
+
+
+_reload_lock = threading.Lock()
+
+
+def reload_providers() -> dict[str, Any]:
+    """Serialised wrapper: concurrent restarts run one after another."""
+    with _reload_lock:
+        return _reload_providers_locked()
+
+
+def _reload_providers_locked() -> dict[str, Any]:
+    """Re-read the tool YAMLs and apply the difference without exiting.
+
+    New providers are registered, edited ones are unloaded and registered again
+    (their subprocesses are killed and respawn on the next call), deleted ones
+    are removed, and unchanged ones are left alone.  Server-level settings read
+    at import (ports, env file, server name) still need a container restart.
+    """
+    specs = {_provider_key(s): s for s in load_provider_specs(CONFIG_DIR)}
+    removed = sorted(set(_loaded_providers) - set(specs))
+    changed = sorted(
+        n for n, s in specs.items()
+        if n in _loaded_providers and _loaded_providers[n][0] != _fingerprint(s)
+    )
+    added = sorted(set(specs) - set(_loaded_providers))
+    errors: dict[str, str] = {}
+    for name in removed + changed:
+        try:
+            _unload_provider(name)
+        except Exception as exc:  # noqa: BLE001 - keep going with the rest
+            errors[name] = f"unload failed: {exc}"
+            _loaded_providers.pop(name, None)
+        old_state = provider_status.get(name)
+        if old_state is not None:
+            old_state.stale = True
+        provider_status.clear_state(name)
+    pending, states = [], {}
+    for name in changed + added:
+        spec = specs[name]
+        try:
+            if _background_setup_enabled():
+                state = provider_status.ProviderState(name=name)
+                provider_status.set_state(state)
+                register_gated_provider(spec, state)
+                pending.append(spec)
+                states[name] = state
+            else:
+                bootstrap_provider(spec)
+            _note_loaded(spec)
+        except Exception as exc:  # noqa: BLE001
+            # Leave it out of _loaded_providers so the next reload retries it.
+            errors[name] = f"register failed: {exc}"
+            _loaded_providers.pop(name, None)
+            provider_status.clear_state(name)
+    if pending:
+        _start_bootstrap(pending, states)
+    return {"added": added, "changed": changed, "removed": removed, "errors": errors}
+
+
+import tool_registry as _tool_registry_mod
+
+_tool_registry_mod.reloader = reload_providers
+
 if _background_setup_enabled():
     for provider_spec in load_provider_specs(CONFIG_DIR):
         _source_path = provider_spec.get("_config_path", "<unknown>")
@@ -1327,12 +1449,14 @@ if _background_setup_enabled():
         _state = provider_status.ProviderState(name=_provider_name)
         provider_status.set_state(_state)
         register_gated_provider(provider_spec, _state)
+        _note_loaded(provider_spec)
         _PENDING_SPECS.append(provider_spec)
         _PENDING_STATES[_provider_name] = _state
 else:
     # Opt-out: original synchronous behaviour (setup blocks server startup).
     for provider_spec in load_provider_specs(CONFIG_DIR):
         bootstrap_provider(provider_spec)
+        _note_loaded(provider_spec)
 
 
 # ---------------------------------------------------------------------------

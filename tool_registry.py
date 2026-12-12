@@ -43,3 +43,8 @@ def unregister(name: str) -> None:
 def clear() -> None:
     """Remove all entries.  Used only in tests."""
     _registry.clear()
+
+
+# Set by server.py: callable that re-reads the tool YAMLs in process and returns
+# {"added": [...], "changed": [...], "removed": [...]}.  None when only the UI runs.
+reloader: Callable[[], dict[str, Any]] | None = None

@@ -324,3 +324,21 @@ def test_auto_connect_needs_a_page_socket(monkeypatch, fake_cdp, capsys):
     assert webbrowser.open_new(COLAB_URL) is True
     assert launcher._clickers == []
     assert "no page socket" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["", "soon"])
+def test_bad_auto_connect_timeout_falls_back(monkeypatch, value):
+    launcher = _load_launcher(monkeypatch, None, auto_connect="1", auto_timeout=value)
+    assert launcher.AUTO_CONNECT_TIMEOUT == 45
+
+
+def test_finished_clickers_are_dropped(monkeypatch, fake_cdp, fake_page):
+    base, handler = fake_cdp
+    handler.ws_url = fake_page["url"]
+    fake_page["replies"] = ["clicked", "clicked"]
+    launcher = _load_launcher(monkeypatch, base, auto_connect="1")
+    assert webbrowser.open_new(COLAB_URL) is True
+    _join_clicker(launcher)
+    assert webbrowser.open_new(COLAB_URL) is True
+    _join_clicker(launcher)
+    assert len(launcher._clickers) == 1

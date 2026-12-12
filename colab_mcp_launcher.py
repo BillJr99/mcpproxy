@@ -68,7 +68,10 @@ NOTEBOOK_URL = os.environ.get("COLAB_MCP_NOTEBOOK_URL", "").split("#")[0]
 # This skips the consent click a person would otherwise make; turn it on only
 # for a browser you control.
 AUTO_CONNECT = os.environ.get("COLAB_MCP_AUTO_CONNECT", "") == "1"
-AUTO_CONNECT_TIMEOUT = float(os.environ.get("COLAB_MCP_AUTO_CONNECT_TIMEOUT", "45"))
+try:
+    AUTO_CONNECT_TIMEOUT = float(os.environ.get("COLAB_MCP_AUTO_CONNECT_TIMEOUT") or 45)
+except ValueError:
+    AUTO_CONNECT_TIMEOUT = 45.0  # not a number: keep the default rather than fail to start
 
 # Runs in the opened tab.  It acts only on Colab's own host, only on that open
 # dialog, and only on its single "Connect" button; anything else is left alone.
@@ -199,6 +202,7 @@ def _open_in_cdp_browser(url, *args, **kwargs):
     if AUTO_CONNECT:
         page_ws_url = target.get("webSocketDebuggerUrl")
         if page_ws_url:
+            _clickers[:] = [c for c in _clickers if c.is_alive()]
             clicker = threading.Thread(target=_click_connect, args=(page_ws_url,), daemon=True)
             _clickers.append(clicker)
             clicker.start()

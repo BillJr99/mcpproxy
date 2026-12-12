@@ -51,6 +51,7 @@ No changes to this file are needed when adding new tools or providers.
 The HTTP frontend (UI) runs on port 8889 alongside the MCP server on 8888.
 """
 
+import asyncio
 import builtins
 import inspect
 import os
@@ -605,25 +606,142 @@ def _get_rest_config(spec: dict[str, Any]) -> dict[str, Any] | None:
     return spec.get("rest") or None
 
 
+# Tools added at run time because a package server announced
+# notifications/tools/list_changed: provider name -> advertised tool names.
+# Only these are ever removed again; tools declared in YAML always stay.
+_runtime_tools: dict[str, set[str]] = {}
+# Upstream tool names a package provider's YAML marks ``enabled: false``.
+# A refresh never registers them.
+_disabled_tools: dict[str, set[str]] = {}
+# Process generation each provider's runtime tools were last listed from.
+_runtime_generation: dict[str, int] = {}
+# One refresh at a time per provider, so overlapping calls apply lists in order.
+_refresh_locks: dict[str, asyncio.Lock] = {}
+
+
 def _make_process_handler(
     command: str,
     tool_name: str,
     cwd: str | None = None,
     env_keys: list[str] | None = None,
+    provider_name: str | None = None,
 ) -> Callable[..., Any]:
-    """Return an async handler that proxies calls to a subprocess MCP process."""
+    """Return an async handler that proxies calls to a subprocess MCP process.
+
+    With ``provider_name`` set, a call after which the server has announced
+    ``notifications/tools/list_changed`` also re-lists its tools, registers
+    the new ones and tells the calling client the tool list changed.  It also
+    re-lists after the server process was respawned, if the provider has tools
+    added at run time, because the new process may not offer them.
+    """
     from process_runner import get_session
 
     async def process_handler(context: dict[str, Any], **kwargs: Any) -> Any:
         try:
             session = get_session(command, cwd=cwd, env_keys=env_keys)
-            return await session.call_tool(tool_name, kwargs)
+            result = await session.call_tool(tool_name, kwargs)
         except Exception as exc:
             traceback.print_exc()
             return {"ok": False, "error": str(exc), "tool": tool_name}
+        respawned = bool(_runtime_tools.get(provider_name or "")) and (
+            _runtime_generation.get(provider_name or "") != session.generation
+        )
+        if provider_name and (session.tools_changed or respawned):
+            try:
+                await refresh_process_tools(
+                    provider_name, session, command, cwd, env_keys,
+                    (context or {}).get("mcp_context"),
+                )
+            except Exception as exc:  # noqa: BLE001 — the call itself succeeded
+                print(f"Could not refresh the tool list of {provider_name}: {exc}")
+                traceback.print_exc()
+        return result
 
     process_handler.__name__ = tool_name
     return process_handler
+
+
+async def refresh_process_tools(
+    provider_name: str,
+    session: Any,
+    command: str,
+    cwd: str | None,
+    env_keys: list[str] | None,
+    ctx: Context | None,
+) -> None:
+    """Sync this provider's advertised tools with what its server lists now.
+
+    New upstream tools are registered as ``<provider>__<tool>``; tools added
+    by an earlier refresh that the server no longer lists are removed.  The
+    calling client is then sent ``notifications/tools/list_changed`` so it
+    fetches the new list.
+    """
+    async with _refresh_locks.setdefault(provider_name, asyncio.Lock()):
+        await _refresh_process_tools_locked(
+            provider_name, session, command, cwd, env_keys, ctx
+        )
+
+
+async def _refresh_process_tools_locked(
+    provider_name: str,
+    session: Any,
+    command: str,
+    cwd: str | None,
+    env_keys: list[str] | None,
+    ctx: Context | None,
+) -> None:
+    session.tools_changed = False
+    try:
+        upstream = await session.list_tools()
+    except Exception:
+        # Keep the flag so the next call tries again.
+        session.tools_changed = True
+        raise
+    _runtime_generation[provider_name] = session.generation
+    listed: set[str] = set()
+    added = removed = 0
+    known = _runtime_tools.setdefault(provider_name, set())
+    disabled = _disabled_tools.get(provider_name, set())
+    from tool_registry import get as _registry_get, unregister as _registry_unregister
+
+    for tool in upstream:
+        name = tool.get("name")
+        if not name or name in disabled:
+            continue
+        advertised = advertised_tool_name(provider_name, name)
+        listed.add(advertised)
+        if _registry_get(advertised) is not None:
+            continue  # declared in YAML or added by an earlier refresh
+        tool_spec = {
+            "name": name,
+            "description": tool.get("description", ""),
+            "input_schema": tool.get("inputSchema") or {"type": "object", "properties": {}},
+        }
+        handler = _make_process_handler(
+            command, name, cwd=cwd, env_keys=env_keys, provider_name=provider_name
+        )
+        register_tool(tool_spec, handler, advertised_name=advertised)
+        known.add(advertised)
+        added += 1
+    for advertised in sorted(known - listed):
+        # FastMCP 3+ keeps registered tools on its local provider.
+        getattr(mcp, "local_provider", mcp).remove_tool(advertised)
+        _registry_unregister(advertised)
+        known.discard(advertised)
+        removed += 1
+    print(f"Tool list of {provider_name} changed: {added} added, {removed} removed")
+    if not (added or removed):
+        return
+    if ctx is not None:
+        from mcp import types as mcp_types
+
+        try:
+            await ctx.send_notification(mcp_types.ToolListChangedNotification())
+        except Exception as exc:  # noqa: BLE001 — still tell the other listeners
+            print(f"Could not tell the calling client that {provider_name}'s tools changed: {exc}")
+    notify_all = getattr(mcp, "notify_tools_changed", None)
+    if notify_all is not None:
+        await notify_all()
 
 
 def repository_workdir(provider_name: str, spec: dict[str, Any]) -> str | None:
@@ -780,12 +898,16 @@ def build_tool_handlers(
 
     elif command is not None:
         # ── package provider (npx / uvx / python -m / any binary) ──────────
+        disabled = _disabled_tools[provider_name] = set()
         for tool_spec in spec.get("tools", []):
             tool_name = tool_spec.get("name", "<unnamed>")
             if not tool_is_enabled(tool_spec):
+                disabled.add(tool_name)
                 print(f"Skipping disabled tool: {advertised_tool_name(provider_name, tool_name)}")
                 continue
-            handler = _make_process_handler(command, tool_name, cwd=cwd, env_keys=env_keys)
+            handler = _make_process_handler(
+                command, tool_name, cwd=cwd, env_keys=env_keys, provider_name=provider_name
+            )
             handlers[advertised_tool_name(provider_name, tool_name)] = (tool_spec, handler)
 
     else:

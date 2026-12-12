@@ -35,6 +35,11 @@ def get_all() -> dict[str, dict[str, Any]]:
     return dict(_registry)
 
 
+def unregister(name: str) -> None:
+    """Remove ``name`` if present (a run-time tool its server withdrew)."""
+    _registry.pop(name, None)
+
+
 def clear() -> None:
     """Remove all entries.  Used only in tests."""
     _registry.clear()

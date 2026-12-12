@@ -1896,15 +1896,17 @@ The SSH tunnel in Part 3.1 is needed because the Colab page runs in a browser on
 machine. The alternative is to run the browser next to mcpproxy: a Chromium container that
 shares mcpproxy's network namespace. Inside it, the Colab page reaches colab-mcp's WebSocket
 as `localhost:8766`, so no tunnel is needed for Colab sessions, and the launcher can open
-the Colab tab itself, so nobody opens a URL by hand.
+the Colab tab itself, so nobody opens a URL by hand. Colab still asks for consent in the page
+("Connect to a local Colab MCP server", with Cancel and Connect) before it connects, so
+someone clicks Connect in the browser's web desktop once per session.
 
 Which to choose:
 
 - **Desktop browser and SSH tunnel (Part 3.1):** uses your own browser and Google profile.
   You start a tunnel and open the URL every session.
 - **Browser container (this part):** you sign in to Google once, in the container's
-  browser, through its web desktop page. After that, an agent opens Colab sessions with no
-  action from you. The container's profile then holds a signed-in Google session (see the
+  browser, through its web desktop page. After that, an agent opens the Colab tab for each
+  session, and you only click Connect in Colab's consent dialog on the web desktop. The container's profile then holds a signed-in Google session (see the
   security notes below).
 
 The example uses the [LinuxServer.io Chromium image](https://github.com/linuxserver/docker-chromium)
@@ -1970,7 +1972,9 @@ package:
 ```
 
 With `COLAB_MCP_BROWSER_CDP` set, `open_colab_browser_connection` opens the Colab tab in
-that browser (closing the tab it opened last time) and waits for it to connect. If the
+that browser (closing the tab it opened last time) and waits up to 60 seconds for it to
+connect; click Connect in Colab's consent dialog within that time. If it times out, the tab
+stays open: click Connect, then call `open_colab_browser_connection` again. If the
 browser cannot be reached, it returns `false` after 60 seconds and the launcher logs one
 line without the URL; `get_colab_connection_url` still works for the tunnel route.
 

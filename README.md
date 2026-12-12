@@ -1072,7 +1072,7 @@ docker pull ghcr.io/billjr99/mcpproxy:latest
 
 ```bash
 docker run -d --rm \
-  -p 8888:8888 -p 8889:8889 -p 127.0.0.1:8887:8887 \
+  -p 8888:8888 -p 8889:8889 -p 127.0.0.1:8887:8887 -p 127.0.0.1:8766:8766 \
   --env-file .env \
   -e MCP_REMOTE_CONFIG_DIR=/app/.mcp-auth \
   -e MCPPROXY_CALLBACK_FORWARD_PORTS=8887 \
@@ -1086,7 +1086,7 @@ package caches, and provider output files survive container restarts:
 
 ```bash
 docker run -d --rm \
-  -p 8888:8888 -p 8889:8889 -p 127.0.0.1:8887:8887 \
+  -p 8888:8888 -p 8889:8889 -p 127.0.0.1:8887:8887 -p 127.0.0.1:8766:8766 \
   --env-file .env \
   -e MCP_REMOTE_CONFIG_DIR=/app/.mcp-auth \
   -e MCPPROXY_CALLBACK_FORWARD_PORTS=8887 \
@@ -1151,7 +1151,7 @@ mkdir -p ~/.config/mcpproxy/tools
 touch ~/.config/mcpproxy/.env
 
 docker run -d \
-  -p 8888:8888 -p 8889:8889 -p 127.0.0.1:8887:8887 \
+  -p 8888:8888 -p 8889:8889 -p 127.0.0.1:8887:8887 -p 127.0.0.1:8766:8766 \
   --env-file "$HOME/.config/mcpproxy/.env" \
   -e MCP_ENV_FILE=/app/.env \
   -e MCP_REMOTE_CONFIG_DIR=/app/.mcp-auth \
@@ -1218,7 +1218,7 @@ Notes:
 > ```bash
 > docker run -d \
 >   --restart unless-stopped \
->   -p 8888:8888 -p 8889:8889 -p 127.0.0.1:8887:8887 \
+>   -p 8888:8888 -p 8889:8889 -p 127.0.0.1:8887:8887 -p 127.0.0.1:8766:8766 \
 >   --env-file "$HOME/.config/mcpproxy/.env" \
 >   -e MCP_ENV_FILE=/run/secrets/mcpproxy.env \
 >   -e MCP_REMOTE_CONFIG_DIR=/app/.mcp-auth \

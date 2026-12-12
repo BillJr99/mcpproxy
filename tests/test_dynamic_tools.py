@@ -310,3 +310,45 @@ class TestNotificationDelivery:
             assert [t.name for t in tools].count("dyn__run_cell") == 1
         finally:
             await _close_sessions(dynamic_provider)
+
+
+class TestPartialSyncFailures:
+    @pytest.mark.asyncio
+    async def test_a_failed_registration_is_retried_on_the_next_call(
+        self, dynamic_provider, monkeypatch
+    ):
+        real_register = server.register_tool
+        calls = {"n": 0}
+
+        def flaky_register(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient")
+            return real_register(*args, **kwargs)
+
+        try:
+            async with Client(server.mcp) as client:
+                monkeypatch.setattr(server, "register_tool", flaky_register)
+                await client.call_tool("dyn__connect", {})
+                session = _session_for(dynamic_provider)
+                assert session.tools_changed is True
+                await client.call_tool("dyn__disconnect", {})  # flag set again anyway
+                await client.call_tool("dyn__connect", {})
+                names = {t.name for t in await client.list_tools()}
+                assert "dyn__run_cell" in names
+        finally:
+            await _close_sessions(dynamic_provider)
+
+    @pytest.mark.asyncio
+    async def test_a_stale_entry_does_not_block_other_removals(self, dynamic_provider):
+        try:
+            async with Client(server.mcp) as client:
+                await client.call_tool("dyn__connect", {})
+                # A runtime entry FastMCP no longer holds, sorted before run_cell.
+                server._runtime_tools["dyn"].add("dyn__aaa_gone")
+                await client.call_tool("dyn__disconnect", {})
+                names = {t.name for t in await client.list_tools()}
+                assert "dyn__run_cell" not in names
+                assert server._runtime_tools["dyn"] == set()
+        finally:
+            await _close_sessions(dynamic_provider)

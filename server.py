@@ -697,38 +697,46 @@ async def _refresh_process_tools_locked(
         # Keep the flag so the next call tries again.
         session.tools_changed = True
         raise
-    _runtime_generation[provider_name] = session.generation
     listed: set[str] = set()
     added = removed = 0
     known = _runtime_tools.setdefault(provider_name, set())
     disabled = _disabled_tools.get(provider_name, set())
     from tool_registry import get as _registry_get, unregister as _registry_unregister
 
-    for tool in upstream:
-        name = tool.get("name")
-        if not name or name in disabled:
-            continue
-        advertised = advertised_tool_name(provider_name, name)
-        listed.add(advertised)
-        if _registry_get(advertised) is not None:
-            continue  # declared in YAML or added by an earlier refresh
-        tool_spec = {
-            "name": name,
-            "description": tool.get("description", ""),
-            "input_schema": tool.get("inputSchema") or {"type": "object", "properties": {}},
-        }
-        handler = _make_process_handler(
-            command, name, cwd=cwd, env_keys=env_keys, provider_name=provider_name
-        )
-        register_tool(tool_spec, handler, advertised_name=advertised)
-        known.add(advertised)
-        added += 1
-    for advertised in sorted(known - listed):
-        # FastMCP 3+ keeps registered tools on its local provider.
-        getattr(mcp, "local_provider", mcp).remove_tool(advertised)
-        _registry_unregister(advertised)
-        known.discard(advertised)
-        removed += 1
+    try:
+        for tool in upstream:
+            name = tool.get("name")
+            if not name or name in disabled:
+                continue
+            advertised = advertised_tool_name(provider_name, name)
+            listed.add(advertised)
+            if _registry_get(advertised) is not None:
+                continue  # declared in YAML or added by an earlier refresh
+            tool_spec = {
+                "name": name,
+                "description": tool.get("description", ""),
+                "input_schema": tool.get("inputSchema") or {"type": "object", "properties": {}},
+            }
+            handler = _make_process_handler(
+                command, name, cwd=cwd, env_keys=env_keys, provider_name=provider_name
+            )
+            register_tool(tool_spec, handler, advertised_name=advertised)
+            known.add(advertised)
+            added += 1
+        for advertised in sorted(known - listed):
+            try:
+                # FastMCP 3+ keeps registered tools on its local provider.
+                getattr(mcp, "local_provider", mcp).remove_tool(advertised)
+            except Exception as exc:  # noqa: BLE001 — already gone: just forget it
+                print(f"Tool {advertised} was not registered any more: {exc}")
+            _registry_unregister(advertised)
+            known.discard(advertised)
+            removed += 1
+    except Exception:
+        # Retry the whole sync on the next call rather than leave it half done.
+        session.tools_changed = True
+        raise
+    _runtime_generation[provider_name] = session.generation
     print(f"Tool list of {provider_name} changed: {added} added, {removed} removed")
     if not (added or removed):
         return

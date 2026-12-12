@@ -59,3 +59,77 @@ def test_relay_copies_bytes_both_ways(tmp_path):
         relay.wait(timeout=10)
         echo.shutdown()
         echo.server_close()
+
+
+def _start_relay(tmp_path, target_port, listen_port):
+    fake = tmp_path / "docker"
+    # Record the pump's PID, then run it: docker exec -i CONTAINER PYTHON -c PUMP PORT
+    fake.write_text(f'#!/bin/sh\necho $$ >> {tmp_path}/pids\nshift 3\nexec "$@"\n')
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    env = dict(os.environ, PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+               RELAY_PYTHON=sys.executable)
+    relay = subprocess.Popen(
+        [sys.executable, str(RELAY), f"browser:{target_port}:{listen_port}"],
+        env=env, stdout=subprocess.PIPE, text=True,
+    )
+    assert f"relay 127.0.0.1:{listen_port}" in relay.stdout.readline()
+    return relay
+
+
+def _alive(pid):
+    try:
+        state = Path(f"/proc/{pid}/status").read_text()
+    except FileNotFoundError:
+        return False
+    return True  # a zombie (State: Z) still counts: it has not been reaped
+
+
+def test_pump_is_reaped_when_the_target_is_down(tmp_path):
+    target_port = _free_port()  # nothing listens here
+    listen_port = _free_port()
+    relay = _start_relay(tmp_path, target_port, listen_port)
+    try:
+        with socket.create_connection(("127.0.0.1", listen_port), timeout=10) as c:
+            assert c.recv(10) == b""  # the relay closes the client side
+            deadline = time.time() + 10
+            while not (tmp_path / "pids").exists() and time.time() < deadline:
+                time.sleep(0.05)
+            pid = int((tmp_path / "pids").read_text().split()[0])
+            # The client keeps its socket open; the pump must still be reaped.
+            deadline = time.time() + 10
+            while _alive(pid) and time.time() < deadline:
+                time.sleep(0.1)
+            assert not _alive(pid)
+    finally:
+        relay.terminate()
+        relay.wait(timeout=10)
+
+
+def test_large_response_arrives_intact(tmp_path):
+    payload = os.urandom(4 * 1024 * 1024)
+
+    class _Blob(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.recv(16)
+            self.request.sendall(payload)
+
+    blob = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _Blob)
+    threading.Thread(target=blob.serve_forever, daemon=True).start()
+    listen_port = _free_port()
+    relay = _start_relay(tmp_path, blob.server_address[1], listen_port)
+    try:
+        with socket.create_connection(("127.0.0.1", listen_port), timeout=30) as c:
+            c.sendall(b"go")
+            got = bytearray()
+            while len(got) < len(payload):
+                time.sleep(0.001)  # a slow reader, so the pipes fill up
+                chunk = c.recv(65536)
+                if not chunk:
+                    break
+                got += chunk
+            assert bytes(got) == payload
+    finally:
+        relay.terminate()
+        relay.wait(timeout=10)
+        blob.shutdown()
+        blob.server_close()

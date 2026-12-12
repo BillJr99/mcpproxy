@@ -90,6 +90,9 @@ _opened_tab: list = []
 def _open_in_cdp_browser(url, *args, **kwargs):
     """Open *url* in the browser at BROWSER_CDP; return True if a tab opened.
 
+    colab-mcp calls this from its event loop, so each CDP request has a short
+    timeout (2 s); the endpoint is on loopback and answers at once or refuses.
+
     Without BROWSER_CDP there is no browser here, and the agent asks for the
     URL with get_colab_connection_url instead.  Errors never mention the URL,
     because it carries the connection token.
@@ -99,7 +102,7 @@ def _open_in_cdp_browser(url, *args, **kwargs):
     if _opened_tab:
         # colab-mcp takes one connection at a time; drop the previous tab.
         try:
-            urllib.request.urlopen(f"{BROWSER_CDP}/json/close/{_opened_tab.pop()}", timeout=5).close()
+            urllib.request.urlopen(f"{BROWSER_CDP}/json/close/{_opened_tab.pop()}", timeout=2).close()
         except Exception:
             pass
     # Encode every reserved character, so the #token fragment stays inside the
@@ -109,7 +112,7 @@ def _open_in_cdp_browser(url, *args, **kwargs):
         method="PUT",
     )
     try:
-        with urllib.request.urlopen(request, timeout=5) as response:
+        with urllib.request.urlopen(request, timeout=2) as response:
             _opened_tab.append(json.load(response)["id"])
     except Exception as exc:
         print(

@@ -35,10 +35,11 @@ def up():
         pass
 threading.Thread(target=up, daemon=True).start()
 while True:
-    b = s.recv(65536)
+    b = memoryview(s.recv(65536))
     if not b:
         break
-    os.write(1, b)
+    while b:
+        b = b[os.write(1, b):]
 """
 
 
@@ -63,10 +64,17 @@ def _handler(container, port):
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        await asyncio.gather(_copy(client_r, proc.stdin), _copy(proc.stdout, client_w))
-        if proc.returncode is None:
-            proc.kill()
-        await proc.wait()
+        upstream = asyncio.create_task(_copy(client_r, proc.stdin))
+        try:
+            # The connection is over when the container side ends; the client
+            # side may end first (a half-close) while the reply is still coming.
+            await _copy(proc.stdout, client_w)
+        finally:
+            upstream.cancel()
+            client_w.close()
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
     return handle
 
 

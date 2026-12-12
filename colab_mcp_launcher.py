@@ -21,6 +21,10 @@ then starts colab-mcp unchanged:
   with another Colab notebook URL, for example ``assets/colab-gpu-t4.ipynb`` in
   this repository opened through Colab's GitHub viewer, whose metadata asks for
   a T4 GPU runtime.  The connection fragment is kept.
+* ``COLAB_MCP_AUTO_CONNECT=1`` (optional, with ``COLAB_MCP_BROWSER_CDP``) also
+  clicks Connect in Colab's "Connect to a local Colab MCP server" consent
+  dialog in the tab it opened, so no one has to.  It skips that consent click,
+  so use it only with a browser you control.
 * a new tool, ``get_colab_connection_url``, returns the URL to open instead.
 
 colab-mcp's own checks still apply: the socket accepts only the Colab origins,
@@ -37,6 +41,8 @@ YAML runs it with ``uv run``, for example::
 import json
 import os
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,6 +59,66 @@ BROWSER_CDP = os.environ.get("COLAB_MCP_BROWSER_CDP", "").rstrip("/")
 # A notebook to open instead of Colab's empty scratch notebook, for example one
 # whose metadata asks for a GPU runtime.  The connection fragment is kept.
 NOTEBOOK_URL = os.environ.get("COLAB_MCP_NOTEBOOK_URL", "").split("#")[0]
+
+
+# With COLAB_MCP_AUTO_CONNECT=1, the launcher also clicks Connect in Colab's
+# consent dialog ("Connect to a local Colab MCP server") in the tab it opened.
+# This skips the consent click a person would otherwise make; turn it on only
+# for a browser you control.
+AUTO_CONNECT = os.environ.get("COLAB_MCP_AUTO_CONNECT", "") == "1"
+AUTO_CONNECT_TIMEOUT = float(os.environ.get("COLAB_MCP_AUTO_CONNECT_TIMEOUT", "45"))
+
+# Runs in the opened tab.  It acts only on Colab's own host, only on that open
+# dialog, and only on its single "Connect" button; anything else is left alone.
+_CLICK_CONNECT_JS = """(() => {
+  if (location.protocol === "about:") return "waiting";
+  if (location.hostname !== "colab.research.google.com") return "wrong-host";
+  const dialogs = [...document.querySelectorAll("md-dialog")].filter((d) =>
+    d.open && (d.innerText || "").replace(/\\s+/g, " ").trim()
+      .startsWith("Connect to a local Colab MCP server"));
+  if (dialogs.length !== 1) return "waiting";
+  const buttons = [...dialogs[0].querySelectorAll("md-filled-button")].filter((b) =>
+    (b.textContent || "").trim() === "Connect");
+  if (buttons.length !== 1) return "waiting";
+  buttons[0].click();
+  return "clicked";
+})()"""
+
+# Consent clickers started by this launcher (kept so tests can wait for them).
+_clickers: list = []
+
+
+def _click_connect(page_ws_url):
+    """Click Connect in the consent dialog of one tab, or give up after the timeout."""
+    from websockets.sync.client import connect
+
+    deadline = time.monotonic() + AUTO_CONNECT_TIMEOUT
+    message_id = 0
+    while time.monotonic() < deadline:
+        try:
+            with connect(page_ws_url, open_timeout=5, max_size=None) as ws:
+                while time.monotonic() < deadline:
+                    message_id += 1
+                    ws.send(json.dumps({
+                        "id": message_id,
+                        "method": "Runtime.evaluate",
+                        "params": {"expression": _CLICK_CONNECT_JS, "returnByValue": True},
+                    }))
+                    while True:
+                        reply = json.loads(ws.recv(timeout=5))
+                        if reply.get("id") == message_id:
+                            break
+                    value = reply.get("result", {}).get("result", {}).get("value")
+                    if value == "clicked":
+                        print("colab-mcp: clicked Connect in the Colab consent dialog", file=sys.stderr)
+                        return
+                    if value == "wrong-host":
+                        print("colab-mcp: the opened tab is not a Colab page; not clicking", file=sys.stderr)
+                        return
+                    time.sleep(1)
+        except Exception:
+            time.sleep(1)  # the page may be navigating; try again until the deadline
+    print("colab-mcp: no Colab consent dialog to click before the timeout", file=sys.stderr)
 
 
 def _with_notebook(url):
@@ -120,13 +186,22 @@ def _open_in_cdp_browser(url, *args, **kwargs):
     )
     try:
         with urllib.request.urlopen(request, timeout=2) as response:
-            _opened_tab.append(json.load(response)["id"])
+            target = json.load(response)
+        _opened_tab.append(target["id"])
     except Exception as exc:
         print(
             f"colab-mcp: could not open the Colab tab through CDP: {type(exc).__name__}",
             file=sys.stderr,
         )
         return False
+    if AUTO_CONNECT:
+        page_ws_url = target.get("webSocketDebuggerUrl")
+        if page_ws_url:
+            clicker = threading.Thread(target=_click_connect, args=(page_ws_url,), daemon=True)
+            _clickers.append(clicker)
+            clicker.start()
+        else:
+            print("colab-mcp: CDP returned no page socket; not clicking Connect", file=sys.stderr)
     return True
 
 

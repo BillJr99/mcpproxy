@@ -1897,8 +1897,9 @@ machine. The alternative is to run the browser next to mcpproxy: a Chromium cont
 shares mcpproxy's network namespace. Inside it, the Colab page reaches colab-mcp's WebSocket
 as `localhost:8766`, so no tunnel is needed for Colab sessions, and the launcher can open
 the Colab tab itself, so nobody opens a URL by hand. Colab still asks for consent in the page
-("Connect to a local Colab MCP server", with Cancel and Connect) before it connects, so
-someone clicks Connect in the browser's web desktop once per session.
+("Connect to a local Colab MCP server", with Cancel and Connect) before it connects: either
+someone clicks Connect in the browser's web desktop each session, or, with
+`COLAB_MCP_AUTO_CONNECT=1`, the launcher clicks it.
 
 Which to choose:
 
@@ -1906,7 +1907,8 @@ Which to choose:
   You start a tunnel and open the URL every session.
 - **Browser container (this part):** you sign in to Google once, in the container's
   browser, through its web desktop page. After that, an agent opens the Colab tab for each
-  session, and you only click Connect in Colab's consent dialog on the web desktop. The container's profile then holds a signed-in Google session (see the
+  session, and you click Connect in Colab's consent dialog on the web desktop, or let the
+  launcher click it (`COLAB_MCP_AUTO_CONNECT=1`) and do nothing at all. The container's profile then holds a signed-in Google session (see the
   security notes below).
 
 The example uses the [LinuxServer.io Chromium image](https://github.com/linuxserver/docker-chromium)
@@ -1974,7 +1976,15 @@ package:
 With `COLAB_MCP_BROWSER_CDP` set, `open_colab_browser_connection` opens the Colab tab in
 that browser (closing the tab it opened last time) and waits up to 60 seconds for it to
 connect; click Connect in Colab's consent dialog within that time. If it times out, the tab
-stays open: click Connect, then call `open_colab_browser_connection` again. If the
+stays open: click Connect, then call `open_colab_browser_connection` again.
+
+`COLAB_MCP_AUTO_CONNECT=1` makes the launcher click Connect itself. After opening the tab it
+watches that tab only, for up to `COLAB_MCP_AUTO_CONNECT_TIMEOUT` seconds (default 45), and
+clicks only the single Connect button of an open dialog titled "Connect to a local Colab MCP
+server", and only on `colab.research.google.com`; it never clicks anything else, and stops
+if the tab shows another site. This skips the consent click that Colab asks a person to
+make, so turn it on only for a browser you control and are content to let agents connect
+without you. Add it to the command next to `COLAB_MCP_BROWSER_CDP`. If the
 browser cannot be reached, it returns `false` after 60 seconds and the launcher logs one
 line without the URL; `get_colab_connection_url` still works for the tunnel route.
 

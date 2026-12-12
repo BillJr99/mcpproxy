@@ -266,3 +266,47 @@ class TestRuntimeTools:
                 assert "dyn__run_cell" not in names
         finally:
             await _close_sessions(dynamic_provider)
+
+
+class TestNotificationDelivery:
+    @pytest.mark.asyncio
+    async def test_a_failed_client_notice_does_not_skip_the_broadcast(
+        self, dynamic_provider, monkeypatch
+    ):
+        broadcasts = []
+
+        async def record_broadcast():
+            broadcasts.append(1)
+
+        class BrokenCtx:
+            async def send_notification(self, notification):
+                raise RuntimeError("client went away")
+
+        monkeypatch.setattr(server.mcp, "notify_tools_changed", record_broadcast)
+        session = process_runner.get_session(dynamic_provider)
+        try:
+            await session.call_tool("connect", {})
+            await server.refresh_process_tools(
+                "dyn", session, dynamic_provider, None, None, BrokenCtx()
+            )
+            assert broadcasts == [1]
+            assert tool_registry.get("dyn__run_cell") is not None
+        finally:
+            await _close_sessions(dynamic_provider)
+
+    @pytest.mark.asyncio
+    async def test_concurrent_refreshes_register_each_tool_once(self, dynamic_provider):
+        import asyncio
+
+        session = process_runner.get_session(dynamic_provider)
+        try:
+            await session.call_tool("connect", {})
+            await asyncio.gather(*[
+                server.refresh_process_tools("dyn", session, dynamic_provider, None, None, None)
+                for _ in range(5)
+            ])
+            assert server._runtime_tools["dyn"] == {"dyn__run_cell"}
+            tools = await server.mcp.list_tools()
+            assert [t.name for t in tools].count("dyn__run_cell") == 1
+        finally:
+            await _close_sessions(dynamic_provider)

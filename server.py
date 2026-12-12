@@ -51,6 +51,7 @@ No changes to this file are needed when adding new tools or providers.
 The HTTP frontend (UI) runs on port 8889 alongside the MCP server on 8888.
 """
 
+import asyncio
 import builtins
 import inspect
 import os
@@ -614,6 +615,8 @@ _runtime_tools: dict[str, set[str]] = {}
 _disabled_tools: dict[str, set[str]] = {}
 # Process generation each provider's runtime tools were last listed from.
 _runtime_generation: dict[str, int] = {}
+# One refresh at a time per provider, so overlapping calls apply lists in order.
+_refresh_locks: dict[str, asyncio.Lock] = {}
 
 
 def _make_process_handler(
@@ -673,6 +676,20 @@ async def refresh_process_tools(
     calling client is then sent ``notifications/tools/list_changed`` so it
     fetches the new list.
     """
+    async with _refresh_locks.setdefault(provider_name, asyncio.Lock()):
+        await _refresh_process_tools_locked(
+            provider_name, session, command, cwd, env_keys, ctx
+        )
+
+
+async def _refresh_process_tools_locked(
+    provider_name: str,
+    session: Any,
+    command: str,
+    cwd: str | None,
+    env_keys: list[str] | None,
+    ctx: Context | None,
+) -> None:
     session.tools_changed = False
     try:
         upstream = await session.list_tools()
@@ -718,7 +735,10 @@ async def refresh_process_tools(
     if ctx is not None:
         from mcp import types as mcp_types
 
-        await ctx.send_notification(mcp_types.ToolListChangedNotification())
+        try:
+            await ctx.send_notification(mcp_types.ToolListChangedNotification())
+        except Exception as exc:  # noqa: BLE001 — still tell the other listeners
+            print(f"Could not tell the calling client that {provider_name}'s tools changed: {exc}")
     notify_all = getattr(mcp, "notify_tools_changed", None)
     if notify_all is not None:
         await notify_all()

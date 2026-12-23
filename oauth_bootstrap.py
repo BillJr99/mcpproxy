@@ -258,7 +258,10 @@ def _write_google_token(
     # Granted scopes (space-separated in the response) may differ from requested.
     scope_str = (payload.get("scope") or "").strip()
     scopes = scope_str.split() if scope_str else list(fallback_scopes)
-    expires_in = float(payload.get("expires_in", 3600))
+    # A missing or null lifetime defaults to an hour; float(None) used to raise
+    # after the authorization code had already been consumed.
+    raw_expires = payload.get("expires_in")
+    expires_in = 3600 if raw_expires is None else float(raw_expires)
     expiry = datetime.datetime.fromtimestamp(
         time.time() + expires_in, tz=datetime.timezone.utc
     ).replace(tzinfo=None)  # naive UTC — the format Credentials.to_json() uses

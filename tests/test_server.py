@@ -9,11 +9,12 @@ import json
 import os
 import textwrap
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 import yaml
+from fastmcp import Context
 
 import server
 
@@ -115,10 +116,17 @@ class TestLoadProviderSpecs:
         (config_dir / "mytools.yaml").write_text("code: ''\ntools: []")
         assert len(load_provider_specs(config_dir)) == 1
 
-    def test_invalid_yaml_raises(self, config_dir: Path):
+    def test_invalid_yaml_is_skipped(self, config_dir: Path):
+        """One unreadable file must not stop the rest from loading."""
         (config_dir / "bad.yaml").write_text(": : : bad yaml {{{{")
-        with pytest.raises(Exception):
-            load_provider_specs(config_dir)
+        (config_dir / "good.yaml").write_text("code: ''\ntools: []")
+        specs = load_provider_specs(config_dir)
+        assert [Path(s["_config_path"]).name for s in specs] == ["good.yaml"]
+
+    def test_non_mapping_yaml_is_skipped(self, config_dir: Path):
+        (config_dir / "list.yaml").write_text("- a\n- b\n")
+        (config_dir / "good.yaml").write_text("code: ''\ntools: []")
+        assert len(load_provider_specs(config_dir)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +280,30 @@ class TestBuildTypedSignature:
         props = {"greeting": {"type": "string", "default": "hello"}}
         sig, _ = _build_typed_signature(self._schema(props))
         assert sig.parameters["greeting"].default == "hello"
+
+    @pytest.mark.parametrize(
+        "json_type,expected",
+        [
+            (["string", "null"], str),
+            (["integer", "null"], int),
+            (["null", "number"], float),
+            (["array"], list),
+        ],
+    )
+    def test_nullable_and_list_types_map_to_a_python_type(self, json_type, expected):
+        """Nullable properties are legal JSON Schema and must not abort registration."""
+        props = {"q": {"type": json_type}}
+        sig, annotations = _build_typed_signature(self._schema(props, required=["q"]))
+        assert annotations["q"] is expected
+
+    def test_ctx_property_does_not_collide_with_the_context_parameter(self):
+        """A schema naming a property 'ctx' must not drop the tools after it."""
+        props = {"ctx": {"type": "string"}, "q": {"type": "string"}}
+        sig, annotations = _build_typed_signature(self._schema(props))
+        assert list(sig.parameters.keys()) == ["ctx", "q"]
+        # ctx keeps the Context annotation (the caller's value is dropped); q still exists.
+        assert annotations["ctx"] is Context
+        assert annotations["q"] is Optional[str]
 
 
 # ---------------------------------------------------------------------------

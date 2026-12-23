@@ -287,7 +287,10 @@ def _kill_process_tree(proc: "asyncio.subprocess.Process | None", sig: int = sig
     """Send *sig* to *proc* and every process it spawned (best-effort)."""
     if proc is None:
         return
-    if hasattr(os, "killpg"):
+    # After wait() has reaped the child its PID (and the group it leads) can be
+    # recycled in that instant, so killpg would signal an unrelated process
+    # group.  Only a live child is signalled by group.
+    if proc.returncode is None and hasattr(os, "killpg"):
         try:
             # start_new_session=True makes the child a group leader: pgid == pid.
             os.killpg(proc.pid, sig)
@@ -467,8 +470,12 @@ class ProcessSession:
         self._pending.clear()
 
     def _start_stdout_reader(self) -> None:
-        if self._stdout_task is None or self._stdout_task.done():
-            self._stdout_task = asyncio.ensure_future(self._read_stdout())
+        # A session that was replaced must not leave its old reader draining the
+        # new process's stream.  Cancelled here, not merely overwritten: the old
+        # coroutine would otherwise keep reading and steal replies.
+        if self._stdout_task is not None and not self._stdout_task.done():
+            self._stdout_task.cancel()
+        self._stdout_task = asyncio.ensure_future(self._read_stdout())
 
     async def _request(self, method: str, params: Any, timeout: float) -> dict[str, Any]:
         """Send a request and wait for the reply carrying its own id."""
@@ -591,6 +598,10 @@ class ProcessSession:
         # Begin scraping stderr immediately so an OAuth authorization URL is
         # captured even though the initialize response below blocks until the
         # user finishes authorizing.
+        if self._stderr_task is not None and not self._stderr_task.done():
+            self._stderr_task.cancel()
+        self._stderr_tail.clear()
+        self._pending.clear()
         self._start_stderr_reader()
         self._start_stdout_reader()
         # A generous timeout: an OAuth bridge (mcp-remote) holds the handshake
@@ -616,27 +627,37 @@ class ProcessSession:
     def _build_env(self) -> dict[str, str]:
         """Return the env dict for the subprocess.
 
-        Starts from the current process env, then re-reads the proxy's
-        ``MCP_ENV_FILE`` (if any) so that secret values added via the UI
-        after server start are picked up on the next spawn without
-        requiring a full restart.  Only ``env_keys`` are refreshed from
-        the file — everything else is inherited unchanged.
+        Only variables a command needs to run — ``PATH``, ``HOME``, ``LANG`` and
+        ``MCP_REMOTE_CONFIG_DIR`` — plus the provider's declared ``env_keys``
+        reach the child.  The proxy process carries credentials for *every*
+        provider, so a plain ``os.environ.copy()`` handed all of them to each
+        spawned server; deleting a key from .env did not help, because the
+        inherited parent value stayed.
         """
-        env = os.environ.copy()
-        if not self.env_keys:
-            return env
+        env = {
+            name: os.environ[name]
+            for name in ("PATH", "HOME", "LANG", "MCP_REMOTE_CONFIG_DIR")
+            if name in os.environ
+        }
+        env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+        env.setdefault("HOME", "/")
         env_file = os.environ.get("MCP_ENV_FILE", ".env")
         try:
-            for key, value in read_env_file(env_file).items():
-                if key in self.env_keys:
-                    env[key] = value
-        except OSError as exc:
+            values = read_env_file(env_file)
+        except Exception as exc:
             # Name the path only: a traceback from the parse would carry a
             # line of the file, and that line is a secret.
             print(
-                f"[mcpproxy] could not read env file {env_file}: {exc.strerror}",
+                f"[mcpproxy] could not read env file {env_file}: "
+                f"{type(exc).__name__}",
                 flush=True,
             )
+            values = {}
+        for key in self.env_keys:
+            if key in os.environ:
+                env[key] = os.environ[key]
+            elif key in values:
+                env[key] = values[key]
         return env
 
     def _alive(self) -> bool:

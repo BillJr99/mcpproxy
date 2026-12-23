@@ -163,7 +163,14 @@ def parse_callback_input(raw: str) -> tuple[str, dict[str, str]]:
     value = value.split("#", 1)[0]
 
     if _URL_START_RE.match(value):
-        split = urlsplit(value)
+        try:
+            split = urlsplit(value)
+        except ValueError as exc:
+            # An unmatched IPv6 bracket ("http://[::1/oauth/callback") makes
+            # urlsplit raise; that is a malformed paste, not a server error.
+            raise CallbackInputError(
+                f"That does not parse as a URL: {exc}"
+            ) from None
         # The scheme, host and port are deliberately read and discarded: the
         # replay target is decided server-side, never by the pasted value.
         path = split.path or DEFAULT_CALLBACK_PATH
@@ -250,9 +257,12 @@ async def deliver_to_bridge(port: int, path: str, params: dict[str, str]) -> int
         raise CallbackDeliveryError(
             f"Could not deliver the callback to 127.0.0.1:{port}."
         ) from None
-    if response.status_code >= 400:
+    # follow_redirects=False is deliberate, so a 3xx is an answer in itself:
+    # treating "< 400" as success reported a delivered code when mcp-remote never
+    # received it and left the flow stalled.
+    if not 200 <= response.status_code < 300:
         raise CallbackDeliveryError(
-            f"The bridge rejected the callback (HTTP {response.status_code})."
+            f"The bridge did not accept the callback (HTTP {response.status_code})."
         )
     return response.status_code
 

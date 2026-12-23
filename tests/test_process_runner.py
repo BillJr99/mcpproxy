@@ -90,12 +90,39 @@ class TestBuildEnv:
         assert env["MY_NEW_SECRET"] == "freshvalue"
 
     def test_no_env_keys_skips_file_read(self, tmp_path, monkeypatch):
-        # When env_keys is empty, the session should not touch MCP_ENV_FILE
-        # — it just inherits os.environ.
-        monkeypatch.setenv("MCP_ENV_FILE", str(tmp_path / "nonexistent"))
+        # With no declared keys nothing is read from MCP_ENV_FILE and no
+        # inherited secret reaches the child either.
+        env_file = tmp_path / ".env"
+        env_file.write_text("UNRELATED_SECRET=nope\n")
+        monkeypatch.setenv("MCP_ENV_FILE", str(env_file))
+        monkeypatch.setenv("ANOTHER_PROXY_CREDENTIAL", "yes")
         s = process_runner.ProcessSession("echo hi")
-        env = s._build_env()  # must not raise
-        assert isinstance(env, dict)
+        env = s._build_env()
+        assert "UNRELATED_SECRET" not in env and "ANOTHER_PROXY_CREDENTIAL" not in env
+
+    def test_the_proxy_credential_is_not_handed_to_the_spawned_server(self, monkeypatch):
+        """Every provider's credential used to reach every spawned bridge."""
+        monkeypatch.setenv("OTHER_PROVIDER_TOKEN", "supersecret")
+        s = process_runner.ProcessSession("echo hi", env_keys=["MY_INHERITED"])
+        assert "OTHER_PROVIDER_TOKEN" not in s._build_env()
+
+    def test_declared_key_wins_over_the_file(self, tmp_path, monkeypatch):
+        env_file = tmp_path / ".env"
+        env_file.write_text("MY_INHERITED=filevalue\n")
+        monkeypatch.setenv("MCP_ENV_FILE", str(env_file))
+        monkeypatch.setenv("MY_INHERITED", "envvalue")
+        s = process_runner.ProcessSession("echo hi", env_keys=["MY_INHERITED"])
+        assert s._build_env()["MY_INHERITED"] == "envvalue"
+
+    def test_an_unparseable_env_file_does_not_abort_the_spawn(self, tmp_path, monkeypatch):
+        # The parse error is reported by type only, never with file contents.
+        env_file = tmp_path / ".env"
+        env_file.write_text("MY_NEW_SECRET=freshvalue\n")
+        monkeypatch.setenv("MCP_ENV_FILE", str(env_file))
+        s = process_runner.ProcessSession("echo hi", env_keys=["MY_NEW_SECRET"])
+        monkeypatch.setattr(process_runner, "read_env_file", lambda p: (_ for _ in ()).throw(ValueError("SECRETTEXT")))
+        env = s._build_env()
+        assert env.get("MY_NEW_SECRET") is None
 
 
 class TestIntrospectStderrCapture:

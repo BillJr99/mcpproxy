@@ -630,16 +630,22 @@ class DeviceCodeStore:
                 blob = self._read_blob()
             except DeviceAuthError:
                 blob = None
-            if (
-                blob is not None
-                and cipher is not None
-                and _is_encrypted_blob(blob)
-                and not cipher.matches(blob)
-            ):
-                # The cache was replaced (logout and a new sign-in) while this
-                # flow waited; never overwrite someone else's sign-in.
-                self._finish(flow, "failed", "the stored sign-in changed while waiting")
-                return
+            if blob is not None and _is_encrypted_blob(blob):
+                if cipher is None or not cipher.matches(blob):
+                    # Either the cache was replaced (logout and a new sign-in)
+                    # or the provider stopped configuring encrypt_with_secret
+                    # while an encrypted cache is on disk.  Writing now would
+                    # replace the encrypted tokens with plaintext (and, for a
+                    # resource flow, drop every other resource's tokens), so the
+                    # sign-in must be redone rather than completed silently.
+                    self._finish(
+                        flow,
+                        "failed",
+                        "the stored sign-in is encrypted and can no longer be "
+                        "read with this provider's configuration. Log out, then "
+                        "sign in again.",
+                    )
+                    return
             current = None
             if flow["kind"] == "resource" and blob is not None:
                 try:

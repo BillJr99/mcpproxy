@@ -306,23 +306,36 @@ class TestInvocationFallback:
         assert h.tokens == [HEADER_SECRET]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", [401, 403])
-    async def test_auth_result_retries_once_with_env(self, env_secret, status):
-        h = _Recorder({"ok": False, "status": status}, {"ok": True, "via": "env"})
+    async def test_401_result_retries_once_with_env(self, env_secret):
+        h = _Recorder({"ok": False, "status": 401}, {"ok": True, "via": "env"})
         assert await _invoke(h, HDR) == {"ok": True, "via": "env"}
         assert h.tokens == [HEADER_SECRET, ENV_SECRET]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", [401, 403])
-    async def test_auth_exception_retries_once_with_env(self, env_secret, status):
-        h = _Recorder(_httpx_error(status), {"ok": True, "via": "env"})
+    async def test_403_result_does_not_retry(self, env_secret):
+        """A scope denial must not run the call under the server's credential."""
+        result = {"ok": False, "status": 403}
+        h = _Recorder(result)
+        assert await _invoke(h, HDR) == result
+        assert h.tokens == [HEADER_SECRET]
+
+    @pytest.mark.asyncio
+    async def test_401_exception_retries_once_with_env(self, env_secret):
+        h = _Recorder(_httpx_error(401), {"ok": True, "via": "env"})
         assert await _invoke(h, HDR) == {"ok": True, "via": "env"}
         assert h.tokens == [HEADER_SECRET, ENV_SECRET]
+
+    @pytest.mark.asyncio
+    async def test_403_exception_does_not_retry(self, env_secret):
+        h = _Recorder(_httpx_error(403))
+        with pytest.raises(httpx.HTTPStatusError):
+            await _invoke(h, HDR)
+        assert h.tokens == [HEADER_SECRET]
 
     @pytest.mark.asyncio
     async def test_failed_fallback_returned_without_third_attempt(self, env_secret):
         final = {"ok": False, "status": 401, "error": "HTTP 401"}
-        h = _Recorder({"ok": False, "status": 403}, final, {"ok": True})
+        h = _Recorder({"ok": False, "status": 401}, final, {"ok": True})
         assert await _invoke(h, HDR) == final
         assert h.tokens == [HEADER_SECRET, ENV_SECRET]
 

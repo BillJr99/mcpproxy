@@ -1,7 +1,10 @@
-"""Tests for process_runner.py — cwd threading and session keying."""
+"""Tests for process_runner.py -- cwd threading and session keying."""
 import asyncio
 import asyncio.streams
 import json
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 from unittest.mock import patch
@@ -12,7 +15,7 @@ import process_runner
 
 
 class _NullStdin:
-    """Accepts writes and drains instantly — the tests below exercise the read
+    """Accepts writes and drains instantly -- the tests below exercise the read
     side, but _request has to send before it can wait."""
 
     def write(self, data: bytes) -> None:
@@ -53,7 +56,7 @@ class TestSessionRegistry:
         assert b.cwd == "/b"
 
     def test_no_cwd_is_distinct_from_explicit_none(self):
-        # Both None — should be the same session
+        # Both None -- should be the same session
         a = process_runner.get_session("echo hi")
         b = process_runner.get_session("echo hi", cwd=None)
         assert a is b
@@ -79,7 +82,7 @@ class TestBuildEnv:
         assert env["MY_INHERITED"] == "yes"
 
     def test_reads_from_mcp_env_file(self, tmp_path, monkeypatch):
-        # Simulate a user adding a secret via the UI after server start —
+        # Simulate a user adding a secret via the UI after server start --
         # the value should be picked up from MCP_ENV_FILE on next spawn.
         env_file = tmp_path / ".env"
         env_file.write_text("MY_NEW_SECRET=freshvalue\n")
@@ -90,12 +93,124 @@ class TestBuildEnv:
         assert env["MY_NEW_SECRET"] == "freshvalue"
 
     def test_no_env_keys_skips_file_read(self, tmp_path, monkeypatch):
-        # When env_keys is empty, the session should not touch MCP_ENV_FILE
-        # — it just inherits os.environ.
-        monkeypatch.setenv("MCP_ENV_FILE", str(tmp_path / "nonexistent"))
+        # With no declared keys nothing is read from MCP_ENV_FILE and no
+        # inherited secret reaches the child either.
+        env_file = tmp_path / ".env"
+        env_file.write_text("UNRELATED_SECRET=nope\n")
+        monkeypatch.setenv("MCP_ENV_FILE", str(env_file))
+        monkeypatch.setenv("ANOTHER_PROVIDER_TOKEN", "yes")
         s = process_runner.ProcessSession("echo hi")
-        env = s._build_env()  # must not raise
-        assert isinstance(env, dict)
+        env = s._build_env()
+        assert "UNRELATED_SECRET" not in env and "ANOTHER_PROVIDER_TOKEN" not in env
+
+    def test_the_proxy_credential_is_not_handed_to_the_spawned_server(self, monkeypatch):
+        """Every provider's credential used to reach every spawned bridge."""
+        monkeypatch.setenv("OTHER_PROVIDER_TOKEN", "supersecret")
+        s = process_runner.ProcessSession("echo hi", env_keys=["MY_INHERITED"])
+        assert "OTHER_PROVIDER_TOKEN" not in s._build_env()
+
+    def test_the_file_wins_over_os_environ(self, tmp_path, monkeypatch):
+        """README: a secret changed after start must reach the next spawn."""
+        env_file = tmp_path / ".env"
+        env_file.write_text("MY_INHERITED=filevalue\n")
+        monkeypatch.setenv("MCP_ENV_FILE", str(env_file))
+        monkeypatch.setenv("MY_INHERITED", "stale-from-startup")
+        s = process_runner.ProcessSession("echo hi", env_keys=["MY_INHERITED"])
+        assert s._build_env()["MY_INHERITED"] == "filevalue"
+
+    def test_a_running_setting_is_not_withheld(self, tmp_path, monkeypatch):
+        """Cache, timezone, proxy and certificate settings must keep working."""
+        for name, value in (
+            ("UV_CACHE_DIR", "/root/.cache/uv"),
+            ("PIP_CACHE_DIR", "/root/.cache/pip"),
+            ("TZ", "America/New_York"),
+            ("HTTPS_PROXY", "http://proxy:8080"),
+            ("NO_PROXY", "localhost"),
+            ("SSL_CERT_FILE", "/etc/ssl/cert.pem"),
+            ("NPM_CONFIG_REGISTRY", "https://registry.example.test"),
+        ):
+            monkeypatch.setenv(name, value)
+        s = process_runner.ProcessSession("echo hi", env_keys=[])
+        env = s._build_env()
+        for name in ("UV_CACHE_DIR", "PIP_CACHE_DIR", "TZ", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NPM_CONFIG_REGISTRY"):
+            assert env[name] == os.environ[name], name
+
+    def test_an_undeclared_env_file_key_is_out(self, tmp_path, monkeypatch):
+        env_file = tmp_path / ".env"
+        env_file.write_text("ANOTHER_PROVIDER_KEY=hush\nDECLARED_BY_ME=ok\n")
+        monkeypatch.setenv("MCP_ENV_FILE", str(env_file))
+        s = process_runner.ProcessSession("echo hi", env_keys=["DECLARED_BY_ME"])
+        env = s._build_env()
+        assert "ANOTHER_PROVIDER_KEY" not in env
+        assert env["DECLARED_BY_ME"] == "ok"
+
+    def test_another_providers_credential_name_is_out(self, monkeypatch):
+        """A name another provider declares is withheld from this server."""
+        monkeypatch.setenv("GITHUB_TOKEN", "supersecret")
+        s = process_runner.ProcessSession("echo hi", env_keys=["MY_INHERITED"])
+        assert "GITHUB_TOKEN" not in s._build_env()
+
+    def test_a_plain_name_that_another_provider_declares_is_out(self, monkeypatch):
+        """Nothing in the name says credential: only the loaded specs do."""
+        monkeypatch.setenv("WEATHER_LOGIN", "supersecret")
+        s = process_runner.ProcessSession("echo hi", env_keys=[])
+        monkeypatch.setattr(process_runner, "provider_specs_source", None)
+        assert "WEATHER_LOGIN" in s._build_env()
+        monkeypatch.setattr(process_runner, "provider_specs_source",
+                            lambda: [{"rest": {"auth": {"value_env": "WEATHER_LOGIN"}}}])
+        assert "WEATHER_LOGIN" not in s._build_env()
+
+    def test_the_server_hands_over_its_loaded_specs(self, monkeypatch):
+        import server
+
+        spec = {"auth": {"token_env": "X"}}
+        monkeypatch.setattr(server, "_loaded_providers", {"p": ("fp", spec, set())})
+        assert process_runner.provider_specs_source() == [spec]
+
+    def test_a_spawn_does_not_load_the_server_a_second_time(self):
+        """The proxy runs server.py as __main__, so `import server` would run all of it again."""
+        code = (
+            "import sys, process_runner; "
+            "process_runner.ProcessSession('echo hi', env_keys=[])._build_env(); "
+            "sys.exit('server' in sys.modules)"
+        )
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        assert subprocess.run([sys.executable, "-c", code], cwd=root, timeout=60).returncode == 0
+
+    def test_a_name_that_merely_looks_secret_stays_in(self, monkeypatch):
+        """The hint list is narrow: a server's own ..._KEY setting must survive."""
+        monkeypatch.setenv("EDITOR_CONFIG_KEY", "/etc/editor/key")
+        monkeypatch.setenv("SOME_FLAG", "1")
+        s = process_runner.ProcessSession("echo hi", env_keys=[])
+        env = s._build_env()
+        assert env["EDITOR_CONFIG_KEY"] == "/etc/editor/key"
+        assert env["SOME_FLAG"] == "1"
+
+    def test_the_proxy_settings_are_out(self, monkeypatch):
+        monkeypatch.setenv("MCPPROXY_REST_TIMEOUT", "30")
+        monkeypatch.setenv("MCP_TOOL_CONFIG_DIR", "/app/tools")
+        s = process_runner.ProcessSession("echo hi", env_keys=[])
+        env = s._build_env()
+        assert "MCPPROXY_REST_TIMEOUT" not in env and "MCP_TOOL_CONFIG_DIR" not in env
+
+    def test_the_withheld_names_are_printed_once_per_provider(self, tmp_path, monkeypatch, capsys):
+        env_file = tmp_path / ".env"
+        env_file.write_text("SOMEONE_ELSE_KEY=x\n")
+        monkeypatch.setenv("MCP_ENV_FILE", str(env_file))
+        s = process_runner.ProcessSession("uvx mcp-server-fetch", env_keys=[])
+        s._build_env()
+        out = capsys.readouterr().out
+        assert "SOMEONE_ELSE_KEY" in out and "package.env_keys" in out
+
+    def test_an_unparseable_env_file_does_not_abort_the_spawn(self, tmp_path, monkeypatch):
+        # The parse error is reported by type only, never with file contents.
+        env_file = tmp_path / ".env"
+        env_file.write_text("MY_NEW_SECRET=freshvalue\n")
+        monkeypatch.setenv("MCP_ENV_FILE", str(env_file))
+        s = process_runner.ProcessSession("echo hi", env_keys=["MY_NEW_SECRET"])
+        monkeypatch.setattr(process_runner, "read_env_file", lambda p: (_ for _ in ()).throw(ValueError("SECRETTEXT")))
+        env = s._build_env()
+        assert env.get("MY_NEW_SECRET") is None
 
 
 class TestIntrospectStderrCapture:
@@ -311,7 +426,7 @@ class TestConsumeStderr:
 
 class TestStreamLimit:
     """One MCP message is one line, and asyncio caps a line at 64 KiB by
-    default — which silently makes any server with a large tools/list unusable."""
+    default -- which silently makes any server with a large tools/list unusable."""
 
     @staticmethod
     def _reader(limit: int) -> "asyncio.StreamReader":
@@ -695,7 +810,7 @@ class TestFailedStartLeavesNothingUsable:
     async def test_a_process_that_outlived_a_failed_handshake_is_killed(self):
         # _alive() is "returncode is None", so a surviving process would make the
         # next call_tool skip _start and write to a bridge that never completed
-        # initialize — and read the stale initialize reply as its tool result.
+        # initialize -- and read the stale initialize reply as its tool result.
         session = process_runner.ProcessSession("stub-hang")
         # A process that never answers: the handshake times out, it stays alive.
         session._parts = ["python3", "-c", "import time; time.sleep(30)"]
@@ -746,7 +861,7 @@ class TestRefreshDoesNotBlankHealthyStatus:
 class TestResponseCorrelation:
     """A line off stdout is not necessarily the reply to the request just sent.
     Reading positionally made the first line the "response", and every later
-    call was then answered by the previous call's reply — permanently."""
+    call was then answered by the previous call's reply -- permanently."""
 
     @staticmethod
     def _session(feed: bytes, eof: bool = False) -> process_runner.ProcessSession:
@@ -886,7 +1001,7 @@ class TestHeaderCredentialChecks:
 
     @pytest.mark.parametrize("value", ['"Bearer ghp_x"', "'Bearer ghp_x'"])
     def test_doubly_quoted_values_are_reported(self, value):
-        # Quotes in the *file* are correct and often required — a value with a
+        # Quotes in the *file* are correct and often required -- a value with a
         # space must be quoted or the shell that sources .env truncates it.
         # Quotes surviving into the resolved value mean it was quoted twice.
         msg = process_runner.check_header_credentials(
@@ -936,7 +1051,7 @@ class TestHeaderCredentialChecks:
 
 class TestRejectedCredentialClassification:
     """A bridge that already sends a credential and then falls back to OAuth was
-    told to register an OAuth client — which is the wrong direction entirely."""
+    told to register an OAuth client -- which is the wrong direction entirely."""
 
     DCR = (
         "Fatal error: Error: Incompatible auth server: does not support "
@@ -1002,6 +1117,53 @@ class TestProcessTreeKill:
                 return
             time.sleep(0.05)
         pytest.fail("grandchild survived the process-tree kill")
+
+    def test_a_dead_leaders_group_is_still_killed(self, tmp_path):
+        """npx/uvx exit before the server they launched; the grandchild runs on."""
+        import os
+        import time
+
+        pidfile = tmp_path / "child.pid"
+
+        async def run() -> int:
+            # The leader prints the child's pid and exits at once; the child
+            # sleeps on, in the leader's session (its own process group).
+            session = process_runner.ProcessSession(
+                f"sh -c 'sleep 60 & echo $! > {pidfile}; exit 0'"
+            )
+            session._proc = await asyncio.create_subprocess_exec(
+                *session._parts,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            with process_runner._live_groups_lock:
+                process_runner._live_groups.add(session._proc.pid)
+            for _ in range(100):
+                if pidfile.exists() and pidfile.read_text().strip():
+                    break
+                await asyncio.sleep(0.05)
+            child = int(pidfile.read_text())
+            await session._proc.wait()
+            assert session._proc.returncode is not None, "the leader had to be gone"
+            session.kill()
+            return child
+
+        child = asyncio.run(run())
+        for _ in range(100):
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return
+            try:
+                with open(f"/proc/{child}/stat") as fh:
+                    if fh.read().split(")")[-1].split()[0] == "Z":
+                        return
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            time.sleep(0.05)
+        pytest.fail("grandchild survived its dead leader's kill")
 
     def test_kill_sessions_for_only_touches_matching_commands(self):
         process_runner._sessions.clear()

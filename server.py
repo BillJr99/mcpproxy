@@ -69,6 +69,7 @@ import uvicorn
 import yaml
 from fastmcp import Context, FastMCP
 
+import process_runner
 from config import (
     CONFIG_DIR,
     MCP_HOST,
@@ -172,20 +173,38 @@ def redact_secrets(value: Any) -> Any:
         return "[REDACTION_ERROR]"
 
 
-def load_provider_specs(config_dir: Path) -> list[dict[str, Any]]:
-    """Load all YAML files from config_dir; each is one provider spec."""
-    try:
-        specs: list[dict[str, Any]] = []
-        for path in sorted(config_dir.glob("*.yaml")):
+def load_provider_specs(
+    config_dir: Path, errors: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
+    """Load all YAML files from config_dir; each is one provider spec.
+
+    One unreadable file must not take the whole server down: the import-time
+    loops and ``reload_providers`` both call this, and an exception here would
+    stop every other provider (and the built-in tools) from loading.  A bad file
+    is reported by path and skipped.
+
+    With *errors* given, each skipped file's reason goes into it under the
+    provider name (the filename stem), so a caller that can act on the omission
+    knows which file is at fault instead of just seeing one fewer provider.
+    """
+    specs: list[dict[str, Any]] = []
+    for path in sorted(config_dir.glob("*.yaml")):
+        try:
             with path.open("r", encoding="utf-8") as f:
                 spec = yaml.safe_load(f) or {}
-                spec["_config_path"] = str(path)
-                specs.append(spec)
-        return specs
-    except Exception as exc:
-        print(f"load_provider_specs error: {exc}")
-        traceback.print_exc()
-        raise
+        except Exception as exc:  # noqa: BLE001 — one bad file is not fatal
+            print(f"load_provider_specs: skipping {path}: {type(exc).__name__}: {exc}")
+            if errors is not None:
+                errors[path.stem] = f"unreadable: {type(exc).__name__}"
+            continue
+        if not isinstance(spec, dict):
+            print(f"load_provider_specs: skipping {path}: not a mapping")
+            if errors is not None:
+                errors[path.stem] = "not a mapping"
+            continue
+        spec["_config_path"] = str(path)
+        specs.append(spec)
+    return specs
 
 
 def exec_provider_code(spec: dict[str, Any]) -> dict[str, Any]:
@@ -376,6 +395,12 @@ def resolve_env_defaults(tool_spec: dict[str, Any], kwargs: dict[str, Any]) -> d
     return resolve_secret_defaults(tool_spec, kwargs)
 
 
+# Only 401 means "this credential was not accepted".  A 403 is a decision by
+# the upstream about the *caller's* grant (scope, rate limit, WAF, resource
+# permission); retrying it with the server's own env credential would run the
+# call under a broader identity than the caller presented, and would repeat a
+# possibly mutating request that already failed.
+_RETRYABLE_AUTH_STATUSES = frozenset({401})
 _AUTH_FAILURE_STATUSES = frozenset({401, 403})
 
 
@@ -416,8 +441,23 @@ def _auth_failure_status(outcome: Any) -> int | None:
 
 
 def _is_auth_failure(outcome: Any) -> bool:
-    """True only for an explicit HTTP 401/403 exception or structured result."""
+    """True only for an explicit HTTP 401/403 exception or structured result.
+
+    The status is not looked at in the 2xx body unless it explicitly reports
+    one: an upstream that answers 200 with ``{"status": 401}`` is describing its
+    own payload, not refusing this request.
+    """
     return _auth_failure_status(outcome) is not None
+
+
+def _retryable_auth_status(outcome: Any) -> int | None:
+    """Return 401 when the outcome is an authentication failure worth retrying.
+
+    A caller-header credential that drew a 401 was rejected; the configured env
+    credential may be accepted instead.  403 is deliberately absent.
+    """
+    status = _auth_failure_status(outcome)
+    return status if status in _RETRYABLE_AUTH_STATUSES else None
 
 
 async def invoke_with_secret_fallback(
@@ -429,22 +469,24 @@ async def invoke_with_secret_fallback(
     """Call ``handler`` with the primary kwargs, retrying at most once.
 
     The single retry happens only when the plan carries fallback kwargs (a
-    caller-header credential was used and a configured fallback exists) and
-    the first attempt explicitly failed with HTTP 401/403, i.e. was rejected
-    before authorization, so repeating a mutating call is safe.  Any other
-    failure, and anything the retry itself produces, is returned or raised
-    unchanged.
+    caller-header credential was used and a configured fallback exists) and the
+    first attempt explicitly failed with HTTP 401, i.e. was rejected before
+    authorization, so the configured env credential is a plausible substitute.
+    403 never retries: the upstream answered a decision about the caller's grant,
+    and re-running under another credential both exceeds that grant and risks a
+    second execution of a mutating call.  Any other failure, and anything the
+    retry itself produces, is returned or raised unchanged.
     """
     try:
         result = await handler(context=runtime_context, **plan.primary_kwargs)
     except Exception as exc:
-        status = _auth_failure_status(exc)
+        status = _retryable_auth_status(exc)
         if plan.fallback_kwargs is None or status is None:
             raise
         _log_secret_fallback(tool_label, status, plan)
         return await handler(context=runtime_context, **plan.fallback_kwargs)
     if plan.fallback_kwargs is not None:
-        status = _auth_failure_status(result)
+        status = _retryable_auth_status(result)
         if status is not None:
             _log_secret_fallback(tool_label, status, plan)
             return await handler(context=runtime_context, **plan.fallback_kwargs)
@@ -505,7 +547,23 @@ def _build_typed_signature(
     annotations: dict[str, Any] = {"ctx": Context, "return": Any}
 
     for param_name, param_spec in properties.items():
+        if param_name == "ctx":
+            # The FastMCP Context is injected as ``ctx``; a schema that also
+            # declares it would make inspect.Signature raise "duplicate
+            # parameter name" and drop this tool plus every one after it.  The
+            # caller's value is dropped rather than silently shadowed.
+            print(
+                f"_build_typed_signature: ignoring tool property 'ctx', which is "
+                "reserved for the request context"
+            )
+            continue
         json_type = param_spec.get("type", "string")
+        if isinstance(json_type, list):
+            # A nullable property ("type": ["string", "null"]) is legal JSON
+            # Schema and common in upstream MCP inputSchemas; dict.get() would
+            # raise TypeError on the unhashable list and abort registration of
+            # this tool and every one after it.
+            json_type = next((t for t in json_type if t != "null"), "string")
         py_type: type = _JSON_TYPE_MAP.get(json_type, str)
 
         if param_name in required_fields:
@@ -1230,6 +1288,10 @@ def register_gated_provider(spec: dict[str, Any], state: provider_status.Provide
     except Exception as exc:
         print(f"register_gated_provider error in {source_path}: {exc}")
         traceback.print_exc()
+        # Re-raised, like register_provider: swallowing it here let the caller
+        # record the provider as loaded even though only some of its tools were
+        # registered, so a later reload saw no change and never retried.
+        raise
 
 
 def _make_gate_handler(
@@ -1331,6 +1393,8 @@ _PENDING_STATES: dict[str, provider_status.ProviderState] = {}
 
 # provider name -> (spec fingerprint, spec, advertised tool names), for reload.
 _loaded_providers: dict[str, tuple[str, dict[str, Any], set[str]]] = {}
+# A spawned server must not receive the credentials these specs declare.
+process_runner.provider_specs_source = lambda: [entry[1] for entry in list(_loaded_providers.values())]
 
 
 def _provider_key(spec: dict[str, Any]) -> str:
@@ -1397,14 +1461,23 @@ def _reload_providers_locked() -> dict[str, Any]:
     are removed, and unchanged ones are left alone.  Server-level settings read
     at import (ports, env file, server name) still need a container restart.
     """
-    specs = {_provider_key(s): s for s in load_provider_specs(CONFIG_DIR)}
+    errors: dict[str, str] = {}
+    specs = {_provider_key(s): s for s in load_provider_specs(CONFIG_DIR, errors)}
+    # A provider whose file cannot be read now is not deleted: the last good
+    # registration keeps running and the file's reason goes into `errors`, so a
+    # typo takes a tool out of the advertised list but never silently unloads a
+    # working one.  At startup there is nothing to keep, and the skip stands.
+    for name, reason in errors.items():
+        if name in _loaded_providers:
+            _fp, spec, _names = _loaded_providers[name]
+            specs[name] = spec
+            print(f"reload_providers: keeping '{name}' from its last loaded copy ({reason})")
     removed = sorted(set(_loaded_providers) - set(specs))
     changed = sorted(
         n for n, s in specs.items()
         if n in _loaded_providers and _loaded_providers[n][0] != _fingerprint(s)
     )
     added = sorted(set(specs) - set(_loaded_providers))
-    errors: dict[str, str] = {}
     for name in removed + changed:
         try:
             _unload_provider(name)

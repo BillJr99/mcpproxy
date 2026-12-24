@@ -159,6 +159,11 @@ class TestParseCallbackInput:
         with pytest.raises(relay.CallbackInputError, match="code value"):
             relay.parse_callback_input("code=a%00b&state=s")
 
+    def test_unparsable_url_is_a_user_error_not_a_crash(self):
+        # urlsplit raises ValueError on an unmatched IPv6 bracket.
+        with pytest.raises(relay.CallbackInputError):
+            relay.parse_callback_input("http://[::1/oauth/callback?code=abc&state=xyz")
+
 
 class _Recorder(http.server.BaseHTTPRequestHandler):
     """Stands in for mcp-remote's loopback callback listener."""
@@ -211,6 +216,16 @@ class TestDeliverToBridge:
     async def test_listener_rejection_is_reported(self, listener):
         _Recorder.status = 400
         with pytest.raises(relay.CallbackDeliveryError, match="HTTP 400"):
+            await relay.deliver_to_bridge(
+                listener.server_address[1], "/oauth/callback", {"code": "abc"}
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [301, 302, 307, 308])
+    async def test_redirect_is_not_reported_as_delivered(self, listener, status):
+        """A 3xx means the bridge never received the code."""
+        _Recorder.status = status
+        with pytest.raises(relay.CallbackDeliveryError, match=f"HTTP {status}"):
             await relay.deliver_to_bridge(
                 listener.server_address[1], "/oauth/callback", {"code": "abc"}
             )

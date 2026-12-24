@@ -223,6 +223,16 @@ class TestCompleteGoogle:
         # pending banner entry cleared
         assert "gmail-filters" not in rest_provider.pending_rest_auth
 
+    def test_null_expires_in_does_not_crash_the_exchange(self, oauth_cfg, http_recorder):
+        """A token endpoint that answers expires_in: null must not lose the code."""
+        _, flow = _begin_and_get_flow(oauth_cfg)
+        http_recorder["responses"].append(FakeResponse(json_data={
+            "access_token": "at", "refresh_token": "rt", "expires_in": None,
+        }))
+        assert asyncio.run(complete_authorization(flow, "the-code")) == "at"
+        record = json.loads(Path(oauth_cfg["token_file"]).read_text())
+        assert record["token"] == "at" and record["expiry"].endswith("Z")
+
     def test_token_file_loads_with_google_auth(self, oauth_cfg, http_recorder):
         creds_mod = pytest.importorskip("google.oauth2.credentials")
         _, flow = _begin_and_get_flow(oauth_cfg)

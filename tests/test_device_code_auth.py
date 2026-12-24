@@ -396,6 +396,26 @@ class TestEncryption:
             store.start(None, OTHER_KEY)
         assert info.value.status == "key_mismatch"
 
+    def test_unencrypted_store_does_not_overwrite_an_encrypted_cache(
+        self, idp, inline, sleeps, auth_dir
+    ):
+        """Dropping encrypt_with_secret must not silently rewrite the cache as plaintext."""
+        encrypted = self._signed_in(idp)
+        before = encrypted.cache_path().read_bytes()
+        assert json.loads(before)["cipher"] == "AES-256-GCM"
+
+        plain = DeviceCodeStore("prov", _cfg())
+        # inline: the poller runs synchronously, so this start either completes
+        # or refuses; a refusal must leave the encrypted cache untouched.
+        plain.start(None, None)
+        assert plain.last_flow()["state"] == "failed"
+        # The encrypted cache and its tokens are untouched.
+        assert encrypted.cache_path().read_bytes() == before
+        assert encrypted.access_token("api", CALLER_KEY)
+        raw = encrypted.cache_path().read_text()
+        for token in idp.issued:
+            assert token not in raw
+
     def test_missing_key(self, idp, inline, sleeps, auth_dir):
         store = self._signed_in(idp)
         with pytest.raises(DeviceAuthError) as info:

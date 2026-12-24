@@ -172,13 +172,19 @@ def redact_secrets(value: Any) -> Any:
         return "[REDACTION_ERROR]"
 
 
-def load_provider_specs(config_dir: Path) -> list[dict[str, Any]]:
+def load_provider_specs(
+    config_dir: Path, errors: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
     """Load all YAML files from config_dir; each is one provider spec.
 
     One unreadable file must not take the whole server down: the import-time
     loops and ``reload_providers`` both call this, and an exception here would
     stop every other provider (and the built-in tools) from loading.  A bad file
     is reported by path and skipped.
+
+    With *errors* given, each skipped file's reason goes into it under the
+    provider name (the filename stem), so a caller that can act on the omission
+    knows which file is at fault instead of just seeing one fewer provider.
     """
     specs: list[dict[str, Any]] = []
     for path in sorted(config_dir.glob("*.yaml")):
@@ -187,9 +193,13 @@ def load_provider_specs(config_dir: Path) -> list[dict[str, Any]]:
                 spec = yaml.safe_load(f) or {}
         except Exception as exc:  # noqa: BLE001 — one bad file is not fatal
             print(f"load_provider_specs: skipping {path}: {type(exc).__name__}: {exc}")
+            if errors is not None:
+                errors[path.stem] = f"unreadable: {type(exc).__name__}"
             continue
         if not isinstance(spec, dict):
             print(f"load_provider_specs: skipping {path}: not a mapping")
+            if errors is not None:
+                errors[path.stem] = "not a mapping"
             continue
         spec["_config_path"] = str(path)
         specs.append(spec)
@@ -1448,14 +1458,23 @@ def _reload_providers_locked() -> dict[str, Any]:
     are removed, and unchanged ones are left alone.  Server-level settings read
     at import (ports, env file, server name) still need a container restart.
     """
-    specs = {_provider_key(s): s for s in load_provider_specs(CONFIG_DIR)}
+    errors: dict[str, str] = {}
+    specs = {_provider_key(s): s for s in load_provider_specs(CONFIG_DIR, errors)}
+    # A provider whose file cannot be read now is not deleted: the last good
+    # registration keeps running and the file's reason goes into `errors`, so a
+    # typo takes a tool out of the advertised list but never silently unloads a
+    # working one.  At startup there is nothing to keep, and the skip stands.
+    for name, reason in errors.items():
+        if name in _loaded_providers:
+            _fp, spec, _names = _loaded_providers[name]
+            specs[name] = spec
+            print(f"reload_providers: keeping '{name}' from its last loaded copy ({reason})")
     removed = sorted(set(_loaded_providers) - set(specs))
     changed = sorted(
         n for n, s in specs.items()
         if n in _loaded_providers and _loaded_providers[n][0] != _fingerprint(s)
     )
     added = sorted(set(specs) - set(_loaded_providers))
-    errors: dict[str, str] = {}
     for name in removed + changed:
         try:
             _unload_provider(name)

@@ -66,6 +66,35 @@ async def test_a_notification_is_not_taken_for_the_response(tmp_path):
         await session.close()
 
 
+_SERVER_REQUEST_FIRST = """
+    import json, sys
+    init = json.loads(sys.stdin.readline())
+    # A request from the server (its own id can repeat an outstanding number).
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": init["id"],
+                                 "method": "ping"}) + chr(10))
+    sys.stdout.flush()
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": init["id"], "result": {
+        "protocolVersion": "2024-11-05", "capabilities": {}}}) + chr(10))
+    sys.stdout.flush()
+    sys.stdin.readline()  # notifications/initialized, no response expected
+    req = json.loads(sys.stdin.readline())
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"],
+                                 "result": {"tools": [{"name": "ping"}]}}) + chr(10))
+    sys.stdout.flush()
+    sys.stdin.readline()
+"""
+
+
+@pytest.mark.asyncio
+async def test_a_request_from_the_server_is_not_taken_for_the_response(tmp_path):
+    session = npx_runner.NpxSession(_server(tmp_path, "request", _SERVER_REQUEST_FIRST))
+    try:
+        await asyncio.wait_for(session._start(), timeout=30)
+        assert await session.list_tools() == [{"name": "ping"}]
+    finally:
+        await session.close()
+
+
 @pytest.mark.asyncio
 async def test_chatty_stderr_does_not_block_the_handshake(tmp_path):
     """An undrained stderr pipe fills at ~64 KiB and hangs the child."""

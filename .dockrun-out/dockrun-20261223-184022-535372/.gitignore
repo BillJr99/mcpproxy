@@ -1,0 +1,45 @@
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Dependencies
+node_modules/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+dist/
+*.egg-info/
+.pytest_cache/
+
+# Local tool configs (not committed — mount into Docker at runtime)
+tools/
+
+# Local bind-mount targets for docker-compose.override.yml
+files/
+repos/
+
+# OAuth token cache for mcp-remote bridges (contains live access/refresh tokens)
+.mcp-auth/
+
+# OAuth token cache for REST providers' authorization_code flow (live tokens)
+.rest-auth/
+
+# Legacy Playwright MCP output directory (replaced by ./files in docker-compose)
+.playwright-mcp/

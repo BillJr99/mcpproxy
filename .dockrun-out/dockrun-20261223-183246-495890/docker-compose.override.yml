@@ -1,0 +1,27 @@
+# Development override — replaces user-facing named volumes with local bind mounts.
+# Docker Compose merges this file automatically when you run `docker compose up`.
+# Do NOT commit a .env file; copy .env.example → .env and fill in your secrets.
+#
+# Bind-mounted in dev (so you can inspect / edit on the host):
+#   ./tools  → /app/tools  — provider YAML configs you're editing
+#   ./files  → /app/files  — screenshots, snapshots, anything providers emit
+#   ./repos  → /app/repos  — cloned repo workdirs (build artefacts visible locally)
+#
+# Left as named volumes in dev (cleanliness — these are opaque caches):
+#   mcpproxy-cache    → /root/.cache
+#   mcpproxy-npm      → /root/.npm
+#   mcpproxy-uv-tools → /root/.local/share/uv
+#
+# handlers/ is baked into the image and does not need a mount.
+
+services:
+  mcp-host:
+    volumes:
+      - ./tools:/app/tools
+      - ./files:/app/files
+      - ./repos:/app/repos
+      # OAuth token cache for mcp-remote bridges (Asana, …). Bind-mounted so the
+      # refresh token survives `docker compose down` and you authorize only once.
+      # Gitignored — never commit it (it contains live OAuth tokens).
+      - ./.mcp-auth:/app/.mcp-auth
+      - ./.env:/app/.env

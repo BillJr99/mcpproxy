@@ -1014,9 +1014,11 @@ file has actually changed.
 
 Three consequences worth knowing:
 
-- Values are pushed into the proxy's own environment, and every subprocess it spawns inherits
-  that environment. A secret added after startup will now reach package providers that do not
-  declare it under `package.env_keys`, which previously could not see it.
+<longcat_arg_value>- Values are pushed into the proxy's own environment for its own use. A spawned server no
+  longer inherits it wholesale: a name in `.env` reaches a package provider only when it is
+  declared under `package.env_keys` (that was already true), and the same is now true of a
+  secret added through this panel after startup, which arrives on the next spawn because the
+  file is re-read and wins over the process environment.
 - A key **deleted** from `.env` is removed from the process environment too, so the file stays
   authoritative. A value that something else has since overwritten is left alone.
 - An already-running provider subprocess keeps the environment it was spawned with; it picks up
@@ -1638,10 +1640,11 @@ It is a test-only dependency; the proxy itself does not import it.
   any read or delete happens. `tests/test_builtin_tools.py::TestContainment` runs a
   battery of traversal payloads against every tool and asserts nothing outside the base
   is ever read or removed.
-- Secrets in `.env` are re-read into the proxy's environment when the file changes, and every
-  subprocess it spawns inherits that environment. A secret added after startup therefore reaches
-  package providers that do not declare it under `package.env_keys`, which previously could not
-  see it. Keep unrelated credentials out of a `.env` shared with providers you do not trust.
+- Secrets in `.env` are re-read into the proxy's environment when the file changes. A spawned
+  server gets only its own declared names from it plus the proxy's settings, so a secret added
+  after startup reaches a package provider exactly when it is declared under
+  `package.env_keys`; one that is not declared stays inside the proxy. Keep unrelated
+  credentials out of a `.env` shared with providers you do not trust.
 - Deleting a key from `.env` removes it from the running process environment, so the file stays
   authoritative. A value something else has overwritten in the meantime is left untouched.
 - The built-in `mcpproxy__deletefile` tool permanently deletes files under
@@ -2158,10 +2161,31 @@ Secrets manager quotes values for you whenever they contain a space or another c
 shell would act on, and leaves ordinary settings unquoted; one level of quoting is enough,
 and mcpproxy strips it before handing the value to the bridge.
 
-`env_keys` makes the value re-read from `MCP_ENV_FILE` on every spawn, so a secret you add
-through the **🔑 Secrets** manager takes effect on the next spawn rather than only after a
-container restart. Without it, a variable is picked up only if it was in `.env` when the
-container started (compose loads it via `env_file`; nothing re-reads it afterwards).
+<longcat_arg_value>`env_keys` makes the value re-read from `MCP_ENV_FILE` on every spawn, and that file wins
+over the process environment, so a secret you add through the **🔑 Secrets** manager takes
+effect on the next spawn rather than only after a container restart. A variable that came
+from the shell instead is still inherited for a declared key; without a declaration, a
+variable is picked up only if it was in `.env` when the container started (compose loads it
+via `env_file`; nothing re-reads it afterwards).
+
+Everything else in mcpproxy's own environment is withheld from the child. The proxy carries
+credentials for *every* provider, so a plain inherited environment handed all of them to
+each spawned server; the fix keeps the ordinary settings a command needs and takes out the
+secrets:
+
+| reaches the server | does not |
+| --- | --- |
+| `PATH`, `HOME`, the shell's other settings (`TZ`, cache dirs, proxies, certificate paths, npm/XDG settings) | every name in `.env` |
+| this provider's declared `env_keys` | every credential name any loaded provider declares (code `secrets.env`, REST/auth `*_env`) |
+| `LANG`, `MCP_REMOTE_CONFIG_DIR` | the proxy's own settings (`MCP_TOOL_CONFIG_DIR`, `MCPPROXY_*`, `MCP_UI_*`, …) |
+| | any other variable whose name contains `authorization`, `api_key`/`apikey`, `token` or `password` |
+
+The last row is deliberately narrow (it does not match a bare `..._KEY`), because a generic
+word such as `key` would strip settings a server names for its own use. Spawn prints the
+**names** it withheld, once per provider, and tells you to declare one under
+`package.env_keys`/`repository.env_keys` to pass it; no value is ever printed. Add a setting
+that a provider genuinely needs (say `UV_CACHE_DIR` for a uvx-based server) to that list and
+it is passed again.
 
 mcpproxy checks the value before spawning and refuses with a specific complaint when it is
 missing, set-but-empty, or wrapped in quotes — all of which reach the server as a broken
@@ -2342,14 +2366,23 @@ at its root, mcpproxy parses it after the clone step and surfaces every
 A plain `package:` provider can declare the same thing as `package.env_keys` — see
 [Passing a token instead of doing OAuth](#passing-a-token-instead-of-doing-oauth).
 
-Values themselves live in `MCP_ENV_FILE` (the proxy's `.env`) — the same
-storage every other secret uses. At spawn time and on every restart, the
-server:
+<longcat_arg_value>Values themselves live in `MCP_ENV_FILE` (the proxy's `.env`) — the same
+storage every other secret uses. The values are passed two ways, both of them
+filtered: nothing another provider or the proxy itself owns reaches this server
+(see [Passing a token instead of doing OAuth](#passing-a-token-instead-of-doing-oauth)
+for the exact list).
 
-1. Reads the current values from `MCP_ENV_FILE` and the process environment.
-2. Writes a `.env` file inside `<workdir>` containing only the keys that
+At spawn time and on every restart, the server:
+
+1. Starts from its own environment and removes the names it must withhold:
+   every key in `MCP_ENV_FILE`, every credential name any loaded provider
+   declares, and the proxy's own settings.
+2. Adds back this provider's `repository.env_keys`, taking each value from
+   `MCP_ENV_FILE` when it is there (a secret saved through the UI reaches the
+   next spawn) and from the process environment otherwise.
+3. Writes a `.env` file inside `<workdir>` containing only the keys that
    are actually set (empty / unset keys are skipped).
-3. Passes the same values as environment variables to the spawned MCP
+4. Passes the same values as environment variables to the spawned MCP
    subprocess.
 
 This covers both server styles: code that calls `dotenv.config()` /

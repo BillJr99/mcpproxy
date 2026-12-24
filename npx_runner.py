@@ -50,10 +50,11 @@ class NpxSession:
         """Wait for the reply carrying ``request_id``.
 
         A line read positionally is not necessarily the answer: servers emit
-        notifications and server-to-client requests whenever they like, and a
-        reply that outlived its caller's timeout stays queued behind them.  Read
-        until the id matches; anything else is dropped, which is also what keeps
-        a timed-out reply from answering the next call.
+        notifications and server-to-client requests (a ping, ``roots/list``)
+        whenever they like, and those carry their own ids, which can repeat a
+        number already outstanding.  A message counts as the reply only when it
+        has no ``method``; anything else is dropped, which is also what keeps a
+        timed-out reply from answering the next call.
         """
         assert self._proc and self._proc.stdout
         deadline = asyncio.get_running_loop().time() + timeout
@@ -79,6 +80,10 @@ class NpxSession:
             except json.JSONDecodeError:
                 continue
             if not isinstance(msg, dict):
+                continue
+            if "method" in msg:
+                # A request from the server (ping, roots/list): its own id may
+                # repeat a number already outstanding.
                 continue
             if msg.get("id") == request_id:
                 return msg

@@ -154,6 +154,123 @@ def header_env_vars(command: str) -> list[tuple[str, str]]:
     return _HEADER_ENV_RE.findall(command)
 
 
+# Env-var *names* this process is the source of for a spawned server's own
+# credentials.  mcp-remote substitutes these inside the child (see
+# check_header_credentials), so they must be in the child only when the provider
+# declared them.
+# Substrings of a variable name that mark it as a credential.  Deliberately
+# narrow: a generic word such as "key" would withhold PATH-ish settings and
+# any variable a server happens to name "..._KEY" for its own purposes.
+_HEADER_SECRET_HINTS = ("authorization", "api_key", "apikey", "token", "password")
+
+# Config keys whose value is itself an environment-variable name for a secret
+# (auth.*, rest.auth.*).  The values are names, never secrets, so reading them
+# here stays inside the no-secret-values rule.
+_SECRET_NAME_KEYS = (
+    "token_env",
+    "value_env",
+    "client_id_env",
+    "client_secret_env",
+    "redirect_uri_env",
+    "tenant_env",
+)
+
+# The proxy's own settings, named by module constants rather than literals so a
+# rename cannot silently start withholding something else.  These live in
+# os.environ (docker-compose sets several) and belong to the proxy, not a server.
+_PROXY_ENV_NAMES = frozenset({
+    "MCP_TOOL_CONFIG_DIR", "MCP_ENV_FILE", "MCPPROXY_FILES_DIR", "MCPPROXY_REPOS_DIR",
+    "MCPPROXY_REST_AUTH_DIR", "MCPPROXY_OAUTH_REDIRECT_BASE", "MCPPROXY_BUILD_TIMEOUT",
+    "MCPPROXY_BACKGROUND_SETUP", "MCPPROXY_ENABLE_DELETEFILE", "MCPPROXY_INIT_RETRY_SECONDS",
+    "MCPPROXY_REFRESH_INTERVAL", "MCPPROXY_WARM_REMOTE", "MCPPROXY_STREAM_LIMIT",
+    "MCPPROXY_AUTH_INIT_TIMEOUT", "MCPPROXY_CALLBACK_FORWARD_PORTS",
+    "MCPPROXY_OAUTH_FLOW_TTL", "MCPPROXY_REST_TIMEOUT", "MCPPROXY_REST_MAX_BYTES",
+    "MCPPROXY_REMOTE_CONFIG_DIR", "MCP_SERVER_NAME", "MCP_UI_HOST", "MCP_UI_PORT",
+    "MCP_HOST", "MCP_PORT", "COLAB_MCP_BIND", "COLAB_MCP_PORT", "COLAB_MCP_BROWSER_CDP",
+    "COLAB_MCP_NOTEBOOK_URL",
+})
+
+# Auth blocks mcpproxy reads, at both the provider level and a tool's own.
+_AUTH_BLOCKS = ("auth",)
+
+
+def provider_secret_names(specs: Any) -> set[str]:
+    """Environment-variable *names* every loaded provider treats as a secret.
+
+    A code provider's ``secrets.env``, an auth block's ``*_env`` keys, and each
+    tool's own ``secrets.env``.  Names only; no value is read or returned.
+    """
+    names: set[str] = set()
+    if not specs:
+        return names
+    for spec in specs:
+        if not isinstance(spec, dict):
+            continue
+        for block in _AUTH_BLOCKS:
+            auth = spec.get(block)
+            if isinstance(auth, dict):
+                for key in _SECRET_NAME_KEYS:
+                    value = str(auth.get(key) or "").strip()
+                    if value:
+                        names.add(value)
+        rest = spec.get("rest")
+        if isinstance(rest, dict):
+            auth = rest.get("auth")
+            if isinstance(auth, dict):
+                for key in _SECRET_NAME_KEYS:
+                    value = str(auth.get(key) or "").strip()
+                    if value:
+                        names.add(value)
+        for tool in spec.get("tools") or []:
+            if not isinstance(tool, dict):
+                continue
+            secrets_cfg = tool.get("secrets")
+            if isinstance(secrets_cfg, dict):
+                for value in (secrets_cfg.get("env") or {}).values():
+                    value = str(value or "").strip()
+                    if value:
+                        names.add(value)
+    return names
+
+
+def _loaded_specs() -> Any:
+    """The currently loaded provider specs, or None when server.py is absent.
+
+    Imported lazily and defensively: process_runner is also imported on its own
+    (tests, the wizard), where there is no registry to consult.
+    """
+    try:
+        import server
+    except Exception:  # noqa: BLE001 - no server module in this process
+        return None
+    loaded = getattr(server, "_loaded_providers", None)
+    if not loaded:
+        return None
+    return [entry[1] for entry in loaded.values()]
+
+
+def _secret_names_for_spawn(file_keys: set[str]) -> set[str]:
+    """Names a spawned server must not receive, from any source we know about.
+
+    Three groups, all names: every key in the env file (the file holds secrets,
+    not settings); every name a loaded provider declares as its credential; and
+    the proxy's own settings.  A name that *looks* like a credential but is not
+    declared anywhere still gets withheld, which is why the provider sees the
+    printed list and can declare it.
+    """
+    names = set(file_keys)
+    names |= _PROXY_ENV_NAMES & set(os.environ)
+    try:
+        names |= provider_secret_names(_loaded_specs())
+    except Exception as exc:  # noqa: BLE001 - a bad spec must not break a spawn
+        print(f"[mcpproxy] could not collect provider secret names: {type(exc).__name__}", flush=True)
+    for name in list(os.environ):
+        lowered = name.lower()
+        if any(hint in lowered for hint in _HEADER_SECRET_HINTS):
+            names.add(name)
+    return names
+
+
 def check_header_credentials(command: str, env: dict[str, str]) -> str | None:
     """Return an actionable complaint about a header credential, or None.
 
@@ -283,14 +400,31 @@ _live_groups: set[int] = set()
 _live_groups_lock = threading.Lock()
 
 
+def _group_still_known(pgid: int) -> bool:
+    """Whether ``pgid`` is one this proxy started and has not reaped yet.
+
+    A group id is not reused while any of its members lives, so while the
+    proxy's own record holds the id the group is still this bridge's — even if
+    the leader has already exited and been reaped.  ``_forget_group`` drops the
+    record when the last member is gone (close(), or a later kill), which is
+    what stops a recycled id from being signalled.
+    """
+    with _live_groups_lock:
+        return pgid in _live_groups
+
+
 def _kill_process_tree(proc: "asyncio.subprocess.Process | None", sig: int = signal.SIGKILL) -> None:
-    """Send *sig* to *proc* and every process it spawned (best-effort)."""
+    """Send *sig* to *proc* and every process it spawned (best-effort).
+
+    ``npx`` and ``uvx`` routinely exit before the server they launched, leaving
+    that grandchild running; signalling only the direct child orphaned it (it
+    kept mcp-remote's loopback callback port bound).  The whole group goes, and
+    for an already-reaped leader the group is still signalled while the proxy's
+    own record says it is ours.
+    """
     if proc is None:
         return
-    # After wait() has reaped the child its PID (and the group it leads) can be
-    # recycled in that instant, so killpg would signal an unrelated process
-    # group.  Only a live child is signalled by group.
-    if proc.returncode is None and hasattr(os, "killpg"):
+    if hasattr(os, "killpg") and _group_still_known(proc.pid):
         try:
             # start_new_session=True makes the child a group leader: pgid == pid.
             os.killpg(proc.pid, sig)
@@ -627,23 +761,23 @@ class ProcessSession:
     def _build_env(self) -> dict[str, str]:
         """Return the env dict for the subprocess.
 
-        Only variables a command needs to run — ``PATH``, ``HOME``, ``LANG`` and
-        ``MCP_REMOTE_CONFIG_DIR`` — plus the provider's declared ``env_keys``
-        reach the child.  The proxy process carries credentials for *every*
-        provider, so a plain ``os.environ.copy()`` handed all of them to each
-        spawned server; deleting a key from .env did not help, because the
-        inherited parent value stayed.
+        Starts from a copy of this process' environment and takes out every
+        variable that is a secret of the proxy or of another provider.  A
+        command gets what it declares (``env_keys``) plus whatever it had when
+        the proxy started, minus the credentials: a plain ``os.environ.copy()``
+        handed all of them to each spawned server, and a hard allow-list of a
+        few names broke servers that need their cache, timezone, proxy or
+        certificate settings.  Only names are ever printed, never values.
+
+        The env *file* wins for a declared key, so a secret added through the
+        Secrets UI reaches the next spawn; the process environment is the
+        fallback for a key that came from the shell instead.
         """
-        env = {
-            name: os.environ[name]
-            for name in ("PATH", "HOME", "LANG", "MCP_REMOTE_CONFIG_DIR")
-            if name in os.environ
-        }
-        env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
-        env.setdefault("HOME", "/")
+        env = dict(os.environ)
         env_file = os.environ.get("MCP_ENV_FILE", ".env")
         try:
-            values = read_env_file(env_file)
+            file_values = read_env_file(env_file)
+            file_keys = set(file_values)
         except Exception as exc:
             # Name the path only: a traceback from the parse would carry a
             # line of the file, and that line is a secret.
@@ -652,12 +786,32 @@ class ProcessSession:
                 f"{type(exc).__name__}",
                 flush=True,
             )
-            values = {}
+            file_values, file_keys = {}, set()
+
+        # What this provider asked for, with the file's current value first: a
+        # secret added through the Secrets UI reaches the next spawn, which the
+        # process environment alone would never show.  A declared key absent
+        # from both sources is dropped so it cannot arrive as an empty value.
         for key in self.env_keys:
-            if key in os.environ:
+            if key in file_values:
+                env[key] = file_values[key]
+            elif key in os.environ:
                 env[key] = os.environ[key]
-            elif key in values:
-                env[key] = values[key]
+            else:
+                env.pop(key, None)
+
+        removed = sorted(_secret_names_for_spawn(file_keys))
+        for key in removed:
+            if key in self.env_keys:
+                continue  # declared by this provider: it is theirs to use
+            env.pop(key, None)
+        if removed:
+            print(
+                f"[mcpproxy] {self.command}: withheld from the server: "
+                f"{', '.join(removed)}. Declare one under the provider's "
+                "package.env_keys / repository.env_keys to pass it.",
+                flush=True,
+            )
         return env
 
     def _alive(self) -> bool:
@@ -728,14 +882,18 @@ class ProcessSession:
     def kill(self) -> None:
         """Kill the subprocess tree without awaiting it.
 
-        Signals work from any thread or event loop, unlike ``close()``, which
+<longcat_arg_value>        Signals work from any thread or event loop, unlike ``close()``, which
         must run on the loop that spawned the process.  The owning loop's
         stdout reader then sees EOF and fails whatever was waiting, and the
         next call finds ``_alive()`` false and respawns.
+
+        A leader that already exited is still killed by group: npx and uvx
+        leave the server running, and its group id stays this bridge's until
+        every member is gone.
         """
-        if self._alive():
+        if self._proc is not None and (self._alive() or _group_still_known(self._proc.pid)):
             _kill_process_tree(self._proc)
-            _forget_group(self._proc)
+        _forget_group(self._proc)
 
 
 # Backward-compatible alias
@@ -774,7 +932,12 @@ def kill_sessions_for(command: str) -> int:
     """
     killed = 0
     for (cmd, _cwd, _keys), session in list(_sessions.items()):
-        if cmd == command and session._alive():
+        if cmd != command:
+            continue
+        proc = session._proc
+        # A leader that already exited still owns its group (npx/uvx leave the
+        # server running), so a dead session's group must go too.
+        if session._alive() or (proc is not None and _group_still_known(proc.pid)):
             session.kill()
             killed += 1
     return killed

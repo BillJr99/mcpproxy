@@ -1,0 +1,8 @@
+fastmcp==4.2.9
+pyyaml
+personalcapital2
+fastapi
+python-multipart
+uvicorn[standard]
+httpx
+cryptography

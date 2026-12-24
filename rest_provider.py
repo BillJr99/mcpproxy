@@ -199,21 +199,35 @@ class OAuthTokenManager:
                 f"Token endpoint {self.token_url} returned no access_token"
             )
         self._access_token = token
-        expires_in = float(payload.get("expires_in", 3600))
+        # A missing or null lifetime defaults to an hour; an explicit 0 means
+        # the token is already expired, which must trigger a refresh.
+        raw_expires = payload.get("expires_in")
+        expires_in = 3600 if raw_expires is None else float(raw_expires)
         self._expires_at = time.time() + expires_in
 
 
-# One manager per (token_url, client_id_env, scopes) so all endpoints of a
-# provider share a single cached token (parallels process_runner._sessions).
+
+# One manager per (token_url, client_id_env, client_secret_env, scopes, extra)
+# so all endpoints of a provider share a single cached token (parallels
+# process_runner._sessions).  The secret source and the extra token-endpoint
+# parameters are part of the identity: two providers that differ only in either
+# would otherwise share one token minted with the first provider's credential
+# and audience.
 _token_managers: dict[tuple, OAuthTokenManager] = {}
 
 
-def get_token_manager(auth: dict[str, Any]) -> OAuthTokenManager:
-    key = (
+def _manager_key(auth: dict[str, Any]) -> tuple:
+    return (
         auth.get("token_url", ""),
         auth.get("client_id_env", ""),
+        auth.get("client_secret_env", ""),
         tuple(auth.get("scopes") or ()),
+        tuple(sorted((auth.get("extra") or {}).items())),
     )
+
+
+def get_token_manager(auth: dict[str, Any]) -> OAuthTokenManager:
+    key = _manager_key(auth)
     mgr = _token_managers.get(key)
     if mgr is None:
         mgr = OAuthTokenManager(
@@ -295,9 +309,27 @@ class AuthCodeTokenStore:
             return {}
 
     def _save(self, data: dict[str, Any]) -> None:
+        """Write the token cache atomically with owner-only permissions.
+
+        The file holds a live refresh token in plaintext; a default umask would
+        leave it group/world readable.  A temp file plus os.replace also keeps a
+        concurrent reader from seeing a truncated record.
+        """
         path = self._cache_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data), encoding="utf-8")
+        tmp = path.with_name(path.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
 
     # ── token access ────────────────────────────────────────────────────────
 

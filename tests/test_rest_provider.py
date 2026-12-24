@@ -211,6 +211,15 @@ class TestOAuthTokenManager:
         b = rest_provider.get_token_manager(CC_AUTH)
         assert a is b
 
+    def test_different_client_secret_is_a_distinct_manager(self):
+        """Same token_url/client_id/scopes but another secret must not share the token."""
+        other = {**CC_AUTH, "client_secret_env": "CC_SECRET_OTHER"}
+        assert rest_provider.get_token_manager(other) is not rest_provider.get_token_manager(CC_AUTH)
+
+    def test_different_extra_is_a_distinct_manager(self):
+        other = {**CC_AUTH, "extra": {"audience": "https://other"}}
+        assert rest_provider.get_token_manager(other) is not rest_provider.get_token_manager(CC_AUTH)
+
     def test_reused_across_event_loops(self, http_recorder, monkeypatch):
         """A cached manager warmed in one loop (startup thread) must still work
         from a different loop (MCP server) — the lock must not bind to one loop."""
@@ -269,6 +278,8 @@ class TestAuthCodeTokenStore:
         assert access == "tok"
         # token persisted to disk and pending cleared
         assert (rest_auth_dir / "prov.json").exists()
+        # the refresh token must not be readable by other local users
+        assert ((rest_auth_dir / "prov.json").stat().st_mode & 0o777) == 0o600
         assert "prov" not in rest_provider.pending_rest_auth
         data = json.loads((rest_auth_dir / "prov.json").read_text())
         assert data["refresh_token"] == "ref"

@@ -35,6 +35,30 @@ def test_reload_adds_changes_and_removes(tmp_path, monkeypatch):
     assert r["added"] == r["changed"] == r["removed"] == []
 
 
+def test_an_unreadable_file_keeps_the_last_good_provider(tmp_path, monkeypatch):
+    """A typo must not unload a provider that is still working."""
+    monkeypatch.setattr(server, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(server, "_loaded_providers", {})
+    monkeypatch.setattr(server, "_start_bootstrap", lambda specs, states: None)
+    _write(tmp_path, "rl_bad", "one")
+    assert server.reload_providers()["added"] == ["rl_bad"]
+    spec_before = server._loaded_providers["rl_bad"][1]
+
+    (tmp_path / "rl_bad.yaml").write_text(": : : broken {{{{", encoding="utf-8")
+    r = server.reload_providers()
+    assert "rl_bad" in server._loaded_providers, "a broken file unloaded a working provider"
+    assert server._loaded_providers["rl_bad"][1] is spec_before
+    assert "unreadable" in r["errors"]["rl_bad"]
+
+
+def test_at_startup_an_unreadable_file_is_skipped_with_its_reason(tmp_path):
+    errors: dict[str, str] = {}
+    bad = tmp_path / "gone.yaml"
+    bad.write_text(": : : broken {{{{", encoding="utf-8")
+    assert server.load_provider_specs(tmp_path, errors) == []
+    assert "gone" in errors and "unreadable" in errors["gone"]
+
+
 def test_endpoint_uses_reloader(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from frontend.app import create_app
